@@ -51,7 +51,7 @@
     "selectKb": "Chọn knowledge base",
     "selectModel": "Chọn model",
     "noKbs": "Chưa có knowledge base nào",
-    "noModels": "Không tải được danh sách model",
+    "noModels": "Chưa có model nào — thêm trong Cài đặt",
     "current": "Hiện tại",
     "stop": "Dừng",
     "hint": "Gõ <0>/</0> để xem lệnh"

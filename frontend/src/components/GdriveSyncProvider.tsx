@@ -66,7 +66,9 @@ export default function GdriveSyncProvider({ children }: { children: ReactNode }
     try {
       for await (const event of gdriveSyncEvents(kb, request.signal)) {
         setProgress((current) => current ? updateSyncProgress(current, event) : current)
-        if (event.event === "final" || event.event === "error") terminal = true
+        // "busy" is terminal too: another sync holds the lock — its snapshot
+        // is adopted by the /sync/active poll on the next tick.
+        if (event.event === "final" || event.event === "error" || event.event === "busy") terminal = true
         if (event.event === "done") break
       }
       if (!terminal) throw new Error(t("connector.gdrive.progress.connectionLost"))

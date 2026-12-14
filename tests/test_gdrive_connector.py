@@ -571,6 +571,75 @@ def test_sync_active_and_cancel_endpoints(monkeypatch, kb_dir):
     assert syncs[0]["files"][0]["status"] == "added"
 
 
+def test_set_folder_tracks_poller_sync_for_popup_restore(monkeypatch, kb_dir):
+    """Resume/set-folder starts the poller; its immediate poll must surface
+    in /sync/active so the UI can show the progress popup (like sync-now)."""
+    import time
+
+    _configure_sync(monkeypatch, kb_dir, [_drive_file()])
+    kb = _use_named_kb(monkeypatch, kb_dir)
+    client = _client(monkeypatch)
+    monkeypatch.setattr("openkb.api_connectors_router.get_folder_name", lambda *_: "Docs")
+    response = client.post(
+        "/api/v1/connectors/gdrive/folder",
+        headers=_auth(),
+        json={"kb": kb, "folder_id": "folder1"},
+    )
+    assert response.status_code == 200
+    registry = client.app.state.gdrive_registry
+    try:
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            snaps = client.get("/api/v1/connectors/gdrive/sync/active", headers=_auth()).json()[
+                "syncs"
+            ]
+            if snaps and snaps[0]["phase"] != "running":
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail("tracked resume poll never surfaced a snapshot")
+        snap = snaps[0]
+        assert snap["kb"] == kb
+        assert snap["phase"] == "done"
+        assert snap["files"] == [{"id": "id1", "name": "notes.pdf", "status": "added"}]
+        assert snap["result"]["added"] == 1
+    finally:
+        registry.stop(kb)
+
+
+def test_poller_poll_registers_snapshot(monkeypatch, kb_dir):
+    """Every poller poll (incl. startup resume) is tracked for popup restore."""
+    import threading
+    import time
+
+    _configure_sync(monkeypatch, kb_dir, [_drive_file()])
+    polled = threading.Event()
+
+    def add_then_flag(*_):
+        polled.set()
+        return {"status": "added"}
+
+    monkeypatch.setattr("openkb.connectors.sync_service._default_add", add_then_flag)
+    registry = GDriveSyncRegistry()
+    registry.start("demo", kb_dir)
+    try:
+        assert polled.wait(5)
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            snaps = registry.sync_progress()
+            if snaps and snaps[0]["phase"] != "running":
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail("poller poll never registered a snapshot")
+        snap = snaps[0]
+        assert snap["kb"] == "demo"
+        assert snap["phase"] == "done"
+        assert snap["files"] == [{"id": "id1", "name": "notes.pdf", "status": "added"}]
+    finally:
+        registry.stop("demo")
+
+
 def test_sync_now_conflict_returns_409(monkeypatch, kb_dir):
     from openkb.connectors.sync_service import SyncerState
 
@@ -586,5 +655,30 @@ def test_sync_now_conflict_returns_409(monkeypatch, kb_dir):
             "/api/v1/connectors/gdrive/sync/now", headers=_auth(), json={"kb": kb}
         )
         assert response.status_code == 409
+    finally:
+        syncer.sync_lock.release()
+
+
+def test_sync_stream_reports_busy_during_poller_poll(monkeypatch, kb_dir):
+    from openkb.connectors.sync_service import SyncerState
+
+    _configure_sync(monkeypatch, kb_dir, [])
+    kb = _use_named_kb(monkeypatch, kb_dir)
+    client = _client(monkeypatch)
+    registry = client.app.state.gdrive_registry
+    syncer = SyncerState(kb, kb_dir, 300, 0)
+    syncer.sync_lock.acquire()  # simulate the poller mid-poll
+    registry._syncers[kb] = syncer
+    try:
+        response = client.post(
+            "/api/v1/connectors/gdrive/sync/now?stream=true",
+            headers=_auth(),
+            json={"kb": kb},
+        )
+        events = _sse_events(response.text)
+        assert events[-2][0] == "busy"
+        assert "already in progress" in events[-2][1]["message"]
+        assert events[-1] == ("done", {})
+        assert "error" not in [e for e, _ in events]
     finally:
         syncer.sync_lock.release()

@@ -51,7 +51,7 @@
     "selectKb": "Select a knowledge base",
     "selectModel": "Select a model",
     "noKbs": "No knowledge bases yet",
-    "noModels": "No models found",
+    "noModels": "No models yet — add one in Settings",
     "current": "Current",
     "stop": "Stop",
     "hint": "Type <0>/</0> for commands"

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, StringConstraints, field_validator
 
 
 class QueryRequest(BaseModel):
@@ -449,8 +449,14 @@ class GlobalConfigValues(BaseModel):
     images_enabled: bool | None = None
 
 
+class CustomModel(BaseModel):
+    display_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    requested_model: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
 class GlobalConfigResponse(BaseModel):
     model: str
+    custom_models: list[CustomModel] = Field(default_factory=list)
     language: str
     pageindex_threshold: int
     # Effective global entity-type vocabulary (cleaned; always includes "other").
@@ -473,6 +479,15 @@ class GlobalConfigResponse(BaseModel):
 
 class GlobalConfigPatchRequest(BaseModel):
     config: dict[str, Any] | None = None
+    custom_models: list[CustomModel] | None = None
+
+    @field_validator("custom_models")
+    @classmethod
+    def unique_requested_models(cls, value: list[CustomModel] | None) -> list[CustomModel] | None:
+        if value is not None and len({m.requested_model for m in value}) != len(value):
+            raise ValueError("Requested model must be unique")
+        return value
+
     # Global-default credentials (mirrors KbConfigPatchRequest). Merge-patch
     # semantics via model_fields_set: an ABSENT field is left unchanged, an
     # explicit null CLEARS it. api_key is a SecretStr so its value never lands

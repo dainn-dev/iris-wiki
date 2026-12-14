@@ -212,6 +212,10 @@ class SyncerState:
     sync_lock: threading.Lock = field(default_factory=threading.Lock)
     # Set (via ``stop``) to abort an in-flight poll between files.
     cancelled: threading.Event = field(default_factory=threading.Event)
+    # Factory returning a fresh ManualSyncProgress for each poll (or None to
+    # run untracked). Set by the registry so poller-run syncs surface in
+    # ``sync_progress``/the web UI popup just like manual ``sync_now`` runs.
+    progress_factory: Callable[[], "ManualSyncProgress | None"] | None = None
     events: deque = field(default_factory=lambda: deque(maxlen=_MAX_EVENTS))
     counters: dict[str, int] = field(
         default_factory=lambda: {"added": 0, "skipped": 0, "failed": 0, "removed": 0}
@@ -225,11 +229,13 @@ class SyncerState:
 
 @dataclass
 class ManualSyncProgress:
-    """Server-side snapshot of one ``sync_now`` run.
+    """Server-side snapshot of one tracked sync run.
 
-    Kept after the run finishes (until the next ``sync_now`` for the same KB
-    overwrites it) so a reloaded web UI can rebuild the progress popup via
-    ``GET /sync/active`` instead of losing it with the SSE connection.
+    Written by ``sync_now`` and by a poller poll started with ``track=True``
+    (e.g. the first sync after Resume/Set-folder). Kept after the run
+    finishes (until the next tracked run for the same KB overwrites it) so a
+    reloaded web UI can rebuild the progress popup via ``GET /sync/active``
+    instead of losing it with the SSE connection.
     ``phase``: ``running`` | ``done`` | ``cancelled`` | ``error``.
     """
 
@@ -281,22 +287,47 @@ def _run_poll(
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
     raise_errors: bool = False,
 ) -> dict[str, int] | None:
+    # The snapshot is registered only after sync_lock is held so a poll queued
+    # behind a manual sync can't overwrite that sync's "running" snapshot.
     with syncer.sync_lock:
+        progress = syncer.progress_factory() if syncer.progress_factory is not None else None
+
+        def emit(event: str, data: dict[str, Any]) -> None:
+            if progress is not None:
+                progress.record(event, data)
+            if on_event is not None:
+                on_event(event, data)
+
+        def cancelled() -> bool:
+            return (
+                not syncer.running.is_set()
+                or syncer.cancelled.is_set()
+                or (progress is not None and progress.cancel.is_set())
+            )
+
         try:
             result = sync_once(
                 syncer.kb_dir,
-                on_event=on_event,
-                is_cancelled=lambda: not syncer.running.is_set() or syncer.cancelled.is_set(),
+                on_event=emit,
+                is_cancelled=cancelled,
             )
         except Exception as exc:
             _record_event(syncer, "error", {"message": str(exc)})
             logger.warning("Google Drive sync failed for KB %s: %s", syncer.kb, exc)
+            if progress is not None:
+                with progress.lock:
+                    progress.phase = "error"
+                    progress.error = str(exc)
             if raise_errors:
                 raise
             return None
         for key, n in result.items():
             _inc(syncer, key, n)
         _record_event(syncer, "sync", dict(result))
+        if progress is not None:
+            with progress.lock:
+                progress.result = dict(result)
+                progress.phase = "cancelled" if result.get("cancelled") else "done"
         return result
 
 
@@ -318,18 +349,29 @@ class GDriveSyncRegistry:
         self._syncers: dict[str, SyncerState] = {}
         self._progress: dict[str, ManualSyncProgress] = {}
 
-    def start(self, kb: str, kb_dir: Path) -> SyncerState:
+    def start(self, kb: str, kb_dir: Path, *, wake: bool = False) -> SyncerState:
+        """Start (or refresh) the poller for ``kb``.
+
+        Every poll registers a :class:`ManualSyncProgress` so the web UI
+        progress popup can follow any in-flight sync via :meth:`sync_progress`
+        — not only manual ``sync_now`` runs. ``wake`` makes an already-running
+        poller poll immediately (e.g. after the folder was changed) instead of
+        waiting out the current interval.
+        """
         disk = load_state(kb_dir)
         with self._lock:
             existing = self._syncers.get(kb)
             if existing is not None and existing.running.is_set():
                 existing.poll_seconds = float(disk.poll_seconds)
+                if wake:
+                    existing.wake.set()
                 return existing
             syncer = SyncerState(
                 kb=kb,
                 kb_dir=kb_dir,
                 poll_seconds=float(disk.poll_seconds),
                 started_at=time.time(),
+                progress_factory=lambda: self._new_progress(kb),
             )
             syncer.worker_thread = threading.Thread(
                 target=_run_worker,
@@ -343,6 +385,20 @@ class GDriveSyncRegistry:
         syncer.worker_thread.start()
         _record_event(syncer, "started", {"kb": kb})
         return syncer
+
+    def _new_progress(self, kb: str) -> ManualSyncProgress | None:
+        """Register a fresh :class:`ManualSyncProgress` for ``kb``.
+
+        Returns None when another sync is already running — its snapshot stays
+        authoritative until it reaches a terminal phase.
+        """
+        with self._lock:
+            prog = self._progress.get(kb)
+            if prog is not None and prog.phase == "running":
+                return None
+            prog = ManualSyncProgress(kb=kb, started_at=time.time())
+            self._progress[kb] = prog
+            return prog
 
     def get(self, kb: str) -> SyncerState | None:
         with self._lock:
@@ -432,7 +488,7 @@ class GDriveSyncRegistry:
         return True
 
     def sync_progress(self) -> list[dict[str, Any]]:
-        """Snapshots of every manual sync (running and finished), for UI restore."""
+        """Snapshots of every tracked sync (running and finished), for UI restore."""
         with self._lock:
             progs = list(self._progress.values())
         return [prog.snapshot() for prog in progs]

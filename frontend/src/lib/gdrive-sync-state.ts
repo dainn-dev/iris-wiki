@@ -24,7 +24,7 @@ export type GdriveSyncEvent =
   | { event: "files"; data: { files: { id: string; name: string }[] } }
   | { event: "file"; data: SyncFile }
   | { event: "final"; data: GdriveSyncResult }
-  | { event: "error"; data: { message: string } }
+  | { event: "error" | "busy"; data: { message: string } }
 
 const completedStatuses = new Set<SyncFileStatus>(["added", "skipped", "failed", "removed"])
 

@@ -2,8 +2,19 @@ import { apiFetch } from "./client"
 
 /** Global default scalars (DEFAULT-filled when global.yaml is silent), plus the
  *  global-default credentials read from ~/.config/openkb/.env. */
+/** A hand-added model the gateway's `/models` list doesn't advertise (or a
+ *  friendlier label for one it does). `requested_model` is what's actually
+ *  sent to the LLM (the raw id after any `openai/` prefixing the caller
+ *  needs); `display_name` is shown in the Settings table and chat picker. */
+export interface CustomModel {
+  display_name: string
+  requested_model: string
+}
+
 export interface GlobalConfig {
   model: string
+  /** Hand-added models, global (shared by every KB and every chat session). */
+  custom_models: CustomModel[]
   language: string
   pageindex_threshold: number
   /** CLEANED effective global entity-extraction vocabulary (always includes
@@ -32,6 +43,7 @@ export interface GlobalConfig {
  * "set an empty key" request, not "unchanged" or "clear".
  */
 export interface GlobalConfigPatch {
+  custom_models?: CustomModel[] | null
   config?: {
     model?: string | null
     language?: string | null

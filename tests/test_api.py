@@ -2658,6 +2658,8 @@ def test_global_config_get_defaults_when_absent(monkeypatch, tmp_path):
     body = client.get("/api/v1/config", headers=_auth()).json()
     assert body == {
         "model": "gpt-5.4",
+        "custom_models": [],
+        "images_enabled": True,
         "language": "en",
         "pageindex_threshold": 20,
         # Default entity-type vocabulary when global.yaml sets none.
@@ -2952,6 +2954,49 @@ def test_global_config_patch_roundtrips_openai_api_base(monkeypatch, tmp_path):
     cleared = client.patch("/api/v1/config", json={"openai_api_base": None}, headers=_auth())
     assert cleared.json()["openai_api_base"] is None
     assert "OPENAI_API_BASE" not in (tmp_path / ".env").read_text(encoding="utf-8")
+
+
+def test_global_config_custom_models_roundtrip(monkeypatch, tmp_path):
+    monkeypatch.setattr("openkb.config.GLOBAL_CONFIG_PATH", tmp_path / "global.yaml")
+    monkeypatch.setattr("openkb.config.GLOBAL_CONFIG_DIR", tmp_path)
+    client = _client(monkeypatch)
+
+    models = [
+        {"display_name": "My Sonnet", "requested_model": "openai/cx/claude-sonnet"},
+        {"display_name": "My Opus", "requested_model": "openai/cx/claude-opus"},
+    ]
+    response = client.patch("/api/v1/config", json={"custom_models": models}, headers=_auth())
+    assert response.status_code == 200
+    assert response.json()["custom_models"] == models
+    saved = yaml.safe_load((tmp_path / "global.yaml").read_text())
+    assert saved["custom_models"] == models
+
+    # GET reflects the same list.
+    assert client.get("/api/v1/config", headers=_auth()).json()["custom_models"] == models
+
+    # An explicit null clears the whole list.
+    cleared = client.patch("/api/v1/config", json={"custom_models": None}, headers=_auth())
+    assert cleared.json()["custom_models"] == []
+    assert "custom_models" not in yaml.safe_load((tmp_path / "global.yaml").read_text())
+
+
+def test_global_config_patch_rejects_duplicate_custom_model(monkeypatch, tmp_path):
+    monkeypatch.setattr("openkb.config.GLOBAL_CONFIG_PATH", tmp_path / "global.yaml")
+    monkeypatch.setattr("openkb.config.GLOBAL_CONFIG_DIR", tmp_path)
+    client = _client(monkeypatch)
+
+    response = client.patch(
+        "/api/v1/config",
+        json={
+            "custom_models": [
+                {"display_name": "A", "requested_model": "openai/m1"},
+                {"display_name": "B", "requested_model": "openai/m1"},
+            ]
+        },
+        headers=_auth(),
+    )
+    assert response.status_code == 422
+    assert not (tmp_path / "global.yaml").exists()
 
 
 def test_global_config_patch_credential_rotation_preserves_env_and_registry(monkeypatch, tmp_path):

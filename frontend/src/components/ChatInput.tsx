@@ -9,7 +9,7 @@ import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { listKbs, type KbSummary } from "@/api/kb"
-import { fetchModels } from "@/lib/model-catalog"
+import { useCustomModels } from "@/lib/model-catalog"
 import { cn } from "@/lib/utils"
 
 export interface SlashCommand {
@@ -56,7 +56,7 @@ export default function ChatInput({
 }: Props) {
   const { t } = useTranslation("chat")
   const [kbs, setKbs] = useState<KbSummary[]>([])
-  const [models, setModels] = useState<string[]>([])
+  const customModels = useCustomModels()
   const [value, setValue] = useState("")
   const [cmd, setCmd] = useState<SlashCommand | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
@@ -67,22 +67,9 @@ export default function ChatInput({
     listKbs().then((r) => setKbs(r.knowledge_bases)).catch(() => setKbs([]))
   }, [])
 
-  // Model catalog for the picker: the KB's own API base may differ, so refetch
-  // when the KB changes (fetchModels itself is session-cached + deduped).
-  useEffect(() => {
-    let cancelled = false
-    fetchModels(kbId || undefined)
-      .then((m) => { if (!cancelled) setModels(m) })
-      .catch(() => {})
-    return () => { cancelled = true }
-  }, [kbId])
-
-  // Keep the current selection selectable even when the catalog lacks it.
-  const modelOptions = useMemo(() => {
-    if (model && !models.includes(model)) return [model, ...models]
-    return models
-  }, [models, model])
-  const modelLabel = model ? (model.split("/").pop() ?? model) : t("input.selectModel")
+  const modelLabel = model
+    ? (customModels.find((m) => m.requested_model === model)?.display_name ?? model)
+    : t("input.selectModel")
 
   const query = !cmd && value.startsWith("/") ? value.slice(1) : null
   const filtered = useMemo(() => {
@@ -215,7 +202,7 @@ export default function ChatInput({
             </DropdownMenuContent>
           </DropdownMenu>
 
-          {/* 模型选择：从 {API_BASE}/models 拉取目录，按会话切换 */}
+          {/* Only models manually added in Settings are selectable. */}
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <button
@@ -228,15 +215,24 @@ export default function ChatInput({
               </button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="start" className="w-80 max-h-72 overflow-y-auto">
-              {modelOptions.length === 0 && (
+              {customModels.length === 0 && (
                 <DropdownMenuItem disabled className="text-[13px] text-muted-foreground">
                   {t("input.noModels")}
                 </DropdownMenuItem>
               )}
-              {modelOptions.map((m) => (
-                <DropdownMenuItem key={m} onClick={() => onModelChange?.(m)} className="text-[12px] font-mono2">
-                  {m}
-                  {m === model && <span className="ml-auto text-accent-brand text-[11px]">{t("input.current")}</span>}
+              {customModels.map(({ requested_model, display_name }) => (
+                <DropdownMenuItem
+                  key={requested_model}
+                  onSelect={() => onModelChange?.(requested_model)}
+                  className="text-[12px]"
+                >
+                  <span className="min-w-0">
+                    <span className="block truncate">{display_name}</span>
+                    {display_name !== requested_model && (
+                      <span className="block truncate font-mono2 text-muted-foreground">{requested_model}</span>
+                    )}
+                  </span>
+                  {requested_model === model && <span className="ml-auto text-accent-brand text-[11px]">{t("input.current")}</span>}
                 </DropdownMenuItem>
               ))}
             </DropdownMenuContent>

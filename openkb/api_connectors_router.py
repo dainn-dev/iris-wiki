@@ -162,7 +162,7 @@ async def gdrive_connect(
         if body.folder_id:
             name = await run_in_threadpool(get_folder_name, kb_dir, body.folder_id)
             enable_folder(kb_dir, body.folder_id, name)
-            registry.start(body.kb, kb_dir)
+            registry.start(body.kb, kb_dir, wake=True)
     except (GdriveError, GdriveStoreError, GdriveUnavailableError) as exc:
         raise _http_from_gdrive(exc) from exc
     return _status_payload(body.kb, kb_dir, registry)
@@ -200,7 +200,7 @@ async def gdrive_set_folder(
     try:
         name = await run_in_threadpool(get_folder_name, kb_dir, body.folder_id)
         enable_folder(kb_dir, body.folder_id, name)
-        registry.start(body.kb, kb_dir)
+        registry.start(body.kb, kb_dir, wake=True)
     except (GdriveError, GdriveUnavailableError) as exc:
         raise _http_from_gdrive(exc) from exc
     return _status_payload(body.kb, kb_dir, registry)
@@ -251,6 +251,10 @@ async def _stream_gdrive_sync(
         try:
             result = registry.sync_now(kb, kb_dir, on_event=emit)
             emit("final", {"kb": kb, **result})
+        except SyncInProgressError as exc:
+            # A poller/manual sync holds the lock — not a failure: its
+            # snapshot is already in /sync/active and the UI adopts it.
+            emit("busy", {"message": str(exc)})
         except Exception as exc:
             emit("error", {"message": _sync_error_message(exc)})
         finally:

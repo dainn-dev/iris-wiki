@@ -1,26 +1,33 @@
-import { getModelList } from "@/api/config"
+import { useEffect, useState, useSyncExternalStore } from "react"
+import { getGlobalConfig, type CustomModel } from "@/api/config"
 
-// Module-level cache + in-flight dedupe: model lists are keyed by KB (a KB may
-// point at a different API base) and never refetched within a session — model
-// catalogs change rarely, and pickers are opened often.
-const cache = new Map<string, string[]>()
-const inflight = new Map<string, Promise<string[]>>()
+let revision = 0
+const listeners = new Set<() => void>()
+const subscribe = (listener: () => void) => {
+  listeners.add(listener)
+  return () => { listeners.delete(listener) }
+}
+const getRevision = () => revision
 
-/** Fetch (deduped + session-cached) the model catalog for a KB's API base. */
-export function fetchModels(kb: string | undefined): Promise<string[]> {
-  const key = kb ?? ""
-  const cached = cache.get(key)
-  if (cached) return Promise.resolve(cached)
-  let pending = inflight.get(key)
-  if (!pending) {
-    pending = getModelList(kb)
-      .then((r) => r.models)
-      .catch(() => [] as string[])
-    inflight.set(key, pending)
-    void pending.finally(() => inflight.delete(key))
-  }
-  return pending.then((ids) => {
-    cache.set(key, ids)
-    return ids
-  })
+export function invalidateModelCatalog(): void {
+  revision++
+  listeners.forEach((listener) => listener())
+}
+
+export function useCustomModels(draftModels?: CustomModel[]): CustomModel[] {
+  const version = useSyncExternalStore(subscribe, getRevision)
+  const [manual, setManual] = useState<CustomModel[]>([])
+  const useDraft = draftModels !== undefined
+
+  // A slow or broken gateway must not hide manual entries.
+  useEffect(() => {
+    if (useDraft) return
+    let cancelled = false
+    void getGlobalConfig().then((config) => {
+      if (!cancelled) setManual(config.custom_models ?? [])
+    }).catch(() => {})
+    return () => { cancelled = true }
+  }, [version, useDraft])
+
+  return draftModels ?? manual
 }

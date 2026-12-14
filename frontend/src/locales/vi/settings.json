@@ -14,6 +14,15 @@
     "thresholdInvalid": "Ngưỡng phải là một số nguyên từ 1 trở lên.",
     "imagesEnabledDesc": "Cho phép agent trả về hình ảnh (get_image). Tắt nếu gateway không hỗ trợ nội dung hình ảnh (agent sẽ chỉ đọc văn bản)."
   },
+  "customModels": {
+    "title": "Mô hình tùy chỉnh",
+    "desc": "Thêm mô hình dùng chung cho các KB và ô chat. Dùng khi gateway không trả về mô hình trong /models hoặc khi bạn muốn đặt tên dễ đọc hơn.",
+    "add": "Thêm mô hình",
+    "displayName": "Tên hiển thị (Display name)",
+    "requestedModel": "ID mô hình gửi đi (Requested model)",
+    "duplicate": "ID mô hình này đã tồn tại.",
+    "remove": "Xóa {{name}}"
+  },
   "credSection": {
     "title": "Thông tin xác thực mặc định",
     "desc": "Thông tin xác thực API mặc định toàn cục (được ghi vào ~/.config/openkb/.env; .env của riêng KB và biến môi trường có quyền ưu tiên)",

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Cpu, FolderCog, Cloud, Info, Loader2, Save, KeyRound, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
-import { getGlobalConfig, patchGlobalConfig, type GlobalConfig, type GlobalConfigPatch } from '@/api/config'
+import { getGlobalConfig, patchGlobalConfig, type CustomModel, type GlobalConfig, type GlobalConfigPatch } from '@/api/config'
 import { listKbs, type KbSummary } from '@/api/kb'
 import ConnectorCards from '@/components/ConnectorCards'
 import GdriveConnectorPanel from '@/components/GdriveConnectorPanel'
@@ -12,6 +12,8 @@ import { Switch } from '@/components/ui/switch'
 import { cn } from '@/lib/utils'
 import { UnLanguageDatalist, UN_LANG_LIST_ID } from '@/components/UnLanguageDatalist'
 import { ModelListDatalist, MODEL_LIST_ID } from '@/components/ModelListDatalist'
+import CustomModelsEditor from '@/components/CustomModelsEditor'
+import { invalidateModelCatalog } from '@/lib/model-catalog'
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
@@ -28,9 +30,7 @@ const inputCls =
 
 export default function Settings() {
   // 'kbSettings' is pulled in to REUSE the per-KB gear's credential copy
-  // (keyPlaceholder*/keyHint*/clear/baseLabel/basePlaceholder) verbatim, so the
-  // global and per-KB credential UIs read identically. This only references
-  // those keys; it does not own or modify the kbSettings namespace.
+  // (keyPlaceholder*/keyHint*/clear/basePlaceholder) for consistent copy.
   const { t } = useTranslation(['settings', 'common', 'kbSettings'])
   const [tab, setTab] = useState<string>('model')
 
@@ -60,6 +60,9 @@ export default function Settings() {
   const [apiKey, setApiKey] = useState('')
   const [apiBase, setApiBase] = useState('')
   const [clearKey, setClearKey] = useState(false)
+  // Hand-added models (Settings → Model → "Add model"), written to
+  // global.yaml's custom_models. Shared by every KB and the chat picker.
+  const [customModels, setCustomModels] = useState<CustomModel[]>([])
 
   const [saving, setSaving] = useState(false)
   const [kbs, setKbs] = useState<KbSummary[]>([])
@@ -77,6 +80,7 @@ export default function Settings() {
     setApiBase(c.openai_api_base ?? '')
     setApiKey('')
     setClearKey(false)
+    setCustomModels(c.custom_models ?? [])
   }, [])
 
   // Fetch the global defaults once on mount.
@@ -163,8 +167,14 @@ export default function Settings() {
     if (baseTrim !== currentBase) patch.openai_api_base = baseTrim === '' ? null : baseTrim
     if (clearKey) patch.api_key = null
     else if (apiKey !== '') patch.api_key = apiKey
+    const savedModels = config.custom_models ?? []
+    if (customModels.length !== savedModels.length || customModels.some((m, i) =>
+      m.requested_model !== savedModels[i]?.requested_model || m.display_name !== savedModels[i]?.display_name
+    )) {
+      patch.custom_models = customModels
+    }
     return { patch, dirty: Object.keys(patch).length > 0 }
-  }, [config, model, language, threshold, entityTypes, imagesEnabled, kbRoot, apiBase, apiKey, clearKey])
+  }, [config, model, language, threshold, entityTypes, imagesEnabled, kbRoot, apiBase, apiKey, clearKey, customModels])
 
   const dirty = useMemo(() => buildPatch().dirty, [buildPatch])
 
@@ -177,6 +187,9 @@ export default function Settings() {
     setSaving(true)
     try {
       applyConfig(await patchGlobalConfig(patch))
+      if (patch.openai_api_base !== undefined || patch.api_key !== undefined || patch.custom_models !== undefined) {
+        invalidateModelCatalog()
+      }
       toast.success(t('settings:savedToast'))
     } catch (e) {
       toast.error(t('common:saveError', { error: errMsg(e) }))
@@ -240,7 +253,7 @@ export default function Settings() {
               <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="text-[12px] font-medium text-muted-foreground">{t('common:fields.model')}</label>
-                  <ModelListDatalist />
+                  <ModelListDatalist draftModels={customModels} />
                   <input
                     value={model}
                     list={MODEL_LIST_ID}
@@ -289,6 +302,12 @@ export default function Settings() {
               </div>
             </div>
 
+            <CustomModelsEditor
+              value={customModels}
+              disabled={loading || !config}
+              onChange={setCustomModels}
+            />
+
             {/* 全局默认凭证（写入 ~/.config/openkb/.env） */}
             <div className="anim-fade-up anim-d1 rounded-2xl border border-[hsl(var(--glass-border))] glass-2 p-5">
               <div className="flex items-center gap-2 text-[14px] font-semibold text-foreground">
@@ -300,10 +319,11 @@ export default function Settings() {
 
               <div className="mt-4 space-y-4">
                 <div>
-                  <label className="text-[12px] font-medium text-muted-foreground flex items-center gap-1">
-                    <KeyRound className="w-3 h-3" />API Key
+                  <label htmlFor="llm-api-key" className="text-[12px] font-medium text-muted-foreground flex items-center gap-1">
+                    <KeyRound className="w-3 h-3" />LLM_API_KEY
                   </label>
                   <input
+                    id="llm-api-key"
                     type="password"
                     value={apiKey}
                     autoComplete="new-password"
@@ -344,8 +364,9 @@ export default function Settings() {
                   </div>
                 </div>
                 <div>
-                  <label className="text-[12px] font-medium text-muted-foreground">{t('kbSettings:baseLabel')}</label>
+                  <label htmlFor="llm-base-url" className="text-[12px] font-medium text-muted-foreground">LLM_BASE_URL</label>
                   <input
+                    id="llm-base-url"
                     value={apiBase}
                     disabled={loading || !config}
                     onChange={(e) => setApiBase(e.target.value)}

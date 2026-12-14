@@ -22,6 +22,7 @@ from pydantic import ValidationError
 from openkb import config as _config_module
 from openkb.api_models import (
     _KB_CONFIG_WRITABLE_KEYS,
+    CustomModel,
     GlobalConfigPatchRequest,
     GlobalConfigResponse,
     GlobalConfigValues,
@@ -269,8 +270,19 @@ def read_global_config() -> GlobalConfigResponse:
     env_values: dict[str, str | None] = {}
     if env_path.exists():
         env_values = dict(dotenv_values(str(env_path)))
+    custom_models: dict[str, CustomModel] = {}
+    raw_custom_models = gc.get("custom_models")
+    if isinstance(raw_custom_models, list):
+        for entry in raw_custom_models:
+            try:
+                item = CustomModel.model_validate(entry)
+            except ValidationError:
+                logger.warning("Ignoring invalid custom model in global config")
+                continue
+            custom_models[item.requested_model] = item
     return GlobalConfigResponse(
         model=gc.get("model", DEFAULT_CONFIG["model"]),
+        custom_models=list(custom_models.values()),
         language=gc.get("language", DEFAULT_CONFIG["language"]),
         pageindex_threshold=gc.get("pageindex_threshold", DEFAULT_CONFIG["pageindex_threshold"]),
         # Effective global vocabulary (cleaned; defaults to DEFAULT_ENTITY_TYPES).
@@ -360,12 +372,18 @@ def apply_global_config_patch(request: GlobalConfigPatchRequest) -> None:
             ) from exc
         dumped = validated.model_dump(exclude_unset=True)
 
-    if dumped is None and not write_env and not write_kb_root:
+    write_custom_models = "custom_models" in fields_set
+    if dumped is None and not write_env and not write_kb_root and not write_custom_models:
         return
 
     with _with_global_config_lock():
-        if dumped is not None or write_kb_root:
+        if dumped is not None or write_kb_root or write_custom_models:
             gc = _load_global_config_unlocked()
+            if write_custom_models:
+                if request.custom_models is None:
+                    gc.pop("custom_models", None)
+                else:
+                    gc["custom_models"] = [m.model_dump() for m in request.custom_models]
             if dumped is not None:
                 for key, value in dumped.items():
                     if value is None:

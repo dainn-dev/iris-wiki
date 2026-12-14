@@ -139,7 +139,6 @@ export default function GdriveConnectorPanel({
     run(async () => {
       await gdriveSetFolder(kb, id)
       setPickerOpen(false)
-      void startSync(kb)
     }, t("connector.gdrive.folderSetToast"))
 
   const syncNow = () =>

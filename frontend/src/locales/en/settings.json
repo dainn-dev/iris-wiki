@@ -14,6 +14,15 @@
     "thresholdInvalid": "Threshold must be a whole number of 1 or more.",
     "imagesEnabledDesc": "Let agents return images (get_image). Turn off for gateways that reject image content (agents then read text only)."
   },
+  "customModels": {
+    "title": "Custom models",
+    "desc": "Hand-added models, shared by every KB and the chat picker. Use this when the gateway's /models list doesn't advertise a model, or to give one a friendlier name.",
+    "add": "Add model",
+    "displayName": "Display name",
+    "requestedModel": "Requested model",
+    "duplicate": "A model with this requested-model id already exists.",
+    "remove": "Remove {{name}}"
+  },
   "credSection": {
     "title": "Default credentials",
     "desc": "Global default API credentials (written to ~/.config/openkb/.env; a KB's own .env and process env vars take precedence)",

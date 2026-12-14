@@ -256,7 +256,6 @@ function KbConfigSection({ kb }: { kb: string }) {
       <OverrideRow
         label={t('common:fields.model')}
         field="model"
-        kb={kb}
         source={config.sources.model}
         effective={config.model}
         globalValue={config.global_values.model}
@@ -359,7 +358,7 @@ function KbConfigSection({ kb }: { kb: string }) {
 
 /** One scalar field: a 为本库覆盖 switch + inherited badge OR an override input. */
 function OverrideRow({
-  label, field, source, effective, globalValue, busy, numeric, onSet, onRevert, kb,
+  label, field, source, effective, globalValue, busy, numeric, onSet, onRevert,
 }: {
   label: string
   field: string
@@ -370,7 +369,6 @@ function OverrideRow({
   numeric?: boolean
   onSet: (value: string) => void
   onRevert: () => void
-  kb?: string
 }) {
   const { t } = useTranslation(['kbSettings', 'common'])
   const overridden = source === 'kb'
@@ -385,7 +383,7 @@ function OverrideRow({
   return (
     <div>
       {field === 'language' && <UnLanguageDatalist />}
-      {field === 'model' && <ModelListDatalist kb={kb} />}
+      {field === 'model' && <ModelListDatalist />}
       <div className="flex items-center justify-between">
         <label className="text-[12px] font-medium text-muted-foreground">{label}</label>
         <span className="flex items-center gap-2 text-[11px] text-muted-foreground">
