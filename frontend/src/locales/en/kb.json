@@ -16,8 +16,12 @@
     "successToast": "Upload complete: {{summary}}",
     "existsToast": "Documents already exist, nothing added: {{summary}}",
     "incompleteToast": "Upload interrupted: no completion signal received; refresh to check results",
+    "progressUnavailable": "Upload progress unavailable (server restarted or the record expired); check Documents for the result",
+    "conflict": "An upload is already in progress for this knowledge base",
     "note": "Uploaded documents go into the local raw/ folder and are compiled into the KB automatically; files stay on this machine",
-    "inProgress": "Uploading and compiling…",
+    "checking": "Checking for an in-progress upload…",
+    "transferring": "Uploading…",
+    "processing": "Compiling…",
     "dropzone": "Drop files here, or click to choose",
     "dropzoneHint": "PDF / Word / Markdown / text and more; multi-select supported",
     "progressHeading": "Upload progress · {{count}}",
@@ -28,7 +32,8 @@
       "processing": "Compiling…",
       "added": "Added",
       "skipped": "Skipped",
-      "failed": "Failed"
+      "failed": "Failed",
+      "unknown": "Unknown"
     }
   },
   "docs": {

@@ -128,6 +128,28 @@ class AddResponse(BaseModel):
     failed_count: int
 
 
+class AddCounts(BaseModel):
+    added_count: int
+    skipped_count: int
+    failed_count: int
+
+
+class AddProgressFile(BaseModel):
+    name: str
+    status: Literal["pending", "processing", "added", "skipped", "failed"] = "pending"
+    message: str | None = None
+
+
+class AddProgressSnapshot(BaseModel):
+    id: str
+    phase: Literal["running", "done", "error"] = "running"
+    started_at: float
+    finished_at: float | None = None
+    files: list[AddProgressFile]
+    result: AddCounts | None = None
+    error: str | None = None
+
+
 class KbRequest(BaseModel):
     kb: str = Field(..., min_length=1)
 

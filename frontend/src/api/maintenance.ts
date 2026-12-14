@@ -1,21 +1,43 @@
-import { apiFetch, apiStream, getToken, getApiBase } from "./client"
+import { z } from "zod"
+import { ApiError, apiFetch, apiStream, getToken, getApiBase } from "./client"
 import i18n from "@/lib/i18n"
 
-/** One file's outcome in an `/api/v1/add` response (`AddFileItem`). */
-export interface AddFileItem {
-  original_name: string
-  saved_path: string | null
-  status: string
-  message: string
-}
+const outcome = z.enum(["added", "skipped", "failed"])
+const counts = z.object({
+  added_count: z.int().nonnegative(),
+  skipped_count: z.int().nonnegative(),
+  failed_count: z.int().nonnegative(),
+})
+const message = z.string().nullish()
+const addFile = z.object({ original_name: z.string(), status: outcome, message })
+const addResult = counts.extend({ files: z.array(addFile) })
+const start = z.object({ job_id: z.string().min(1).optional() })
+const streamError = z.object({ message: z.string() })
+const uploadFile = z.object({
+  name: z.string(),
+  status: z.union([z.enum(["pending", "processing"]), outcome]),
+  message,
+})
+const activeUpload = z.object({
+  id: z.string().min(1),
+  phase: z.enum(["running", "done", "error"]),
+  started_at: z.number(),
+  finished_at: z.number().nullable(),
+  files: z.array(uploadFile),
+  result: counts.nullable(),
+  error: z.string().nullable(),
+})
 
-/** `/api/v1/add` JSON response (`AddResponse`). */
-export interface AddResult {
-  kb: string
-  files: AddFileItem[]
-  added_count: number
-  skipped_count: number
-  failed_count: number
+export type UploadFile = z.infer<typeof uploadFile>
+export type UploadSnapshot = z.infer<typeof activeUpload>
+export type UploadCounts = z.infer<typeof counts>
+
+export async function getActiveUpload(kb: string, signal?: AbortSignal): Promise<UploadSnapshot | null> {
+  const data = await apiFetch<unknown>(`/api/v1/add/active?kb=${encodeURIComponent(kb)}`, {
+    signal,
+    cache: "no-store",
+  })
+  return activeUpload.nullable().parse(data)
 }
 
 /** One entry in a watcher's `recent_events` ring buffer (`WatchEventItem`). */
@@ -40,15 +62,12 @@ export interface WatchStatus {
   recent_events: WatchEventItem[]
 }
 
-/**
- * One event surfaced by a streaming `POST /api/v1/add` (`_stream_add_uploads`).
- * The backend also emits `start` / `uploaded` / `done` frames that carry no
- * per-file UI signal, so they are collapsed away here.
- */
+/** Events used by the upload panel; `uploaded`/`done` need no UI update. */
 export type UploadEvent =
-  | { type: "file_start"; index: number; original_name: string }
-  | { type: "file_done"; index: number; file: AddFileItem }
-  | { type: "final"; result: AddResult }
+  | { type: "start"; jobId?: string }
+  | { type: "file_start"; index: number }
+  | { type: "file_done"; index: number; file: z.infer<typeof addFile> }
+  | { type: "final"; result: z.infer<typeof addResult> }
   | { type: "error"; message: string }
 
 /**
@@ -70,9 +89,7 @@ export type UploadEvent =
  * an event to its seeded row by position — robust to duplicate basenames, which
  * name-matching would collide.
  *
- * Pass an optional `signal` to make the upload cancellable — aborting it rejects
- * the in-flight `fetch`/`reader.read()` with an `AbortError` that propagates out
- * (mirrors `apiStream`/`runRecompile`), so navigating away mid-upload cancels it.
+ * Aborting stops the transfer/stream, not a batch the server has accepted.
  */
 export async function streamUpload(
   kb: string,
@@ -93,13 +110,20 @@ export async function streamUpload(
   })
   if (!res.ok || !res.body) {
     let detail = `${res.status} ${res.statusText}`
+    let structured: { code: string; message: string } | undefined
     try {
       const j = await res.json()
-      detail = typeof j.detail === "string" ? j.detail : detail
+      if (typeof j.detail === "string") detail = j.detail
+      else if (typeof j.detail?.code === "string" && typeof j.detail?.message === "string") {
+        structured = { code: j.detail.code, message: j.detail.message }
+        detail = structured.message
+      }
     } catch {
       // keep default message
     }
-    throw new Error(i18n.t("common:errors.uploadFailed", { detail }))
+    const error = new ApiError(res.status, i18n.t("common:errors.uploadFailed", { detail }))
+    error.detail = structured
+    throw error
   }
 
   const reader = res.body.getReader()
@@ -120,7 +144,7 @@ export async function streamUpload(
       const dataLine = lines.find((l) => l.startsWith("data: "))
       if (!eventLine || !dataLine) continue
       const event = eventLine.slice("event: ".length)
-      let data: any
+      let data: unknown
       try {
         data = JSON.parse(dataLine.slice("data: ".length))
       } catch {
@@ -129,20 +153,27 @@ export async function streamUpload(
         continue
       }
       switch (event) {
+        case "start":
+          // `job_id` is additive on the existing `start` frame — absent means
+          // an older server that predates server-side batch tracking; the
+          // caller then has no id to poll/restore with, which is fine since
+          // this stream is still live.
+          onEvent({ type: "start", jobId: start.parse(data).job_id })
+          break
         case "file_start":
           fileCursor += 1
-          onEvent({ type: "file_start", index: fileCursor, original_name: data.original_name })
+          onEvent({ type: "file_start", index: fileCursor })
           break
         case "file_done":
-          onEvent({ type: "file_done", index: fileCursor, file: data as AddFileItem })
+          onEvent({ type: "file_done", index: fileCursor, file: addFile.parse(data) })
           break
         case "final":
-          onEvent({ type: "final", result: data as AddResult })
+          onEvent({ type: "final", result: addResult.parse(data) })
           break
         case "error":
-          onEvent({ type: "error", message: String(data.message ?? "") })
+          onEvent({ type: "error", message: streamError.parse(data).message })
           break
-        // `start` / `uploaded` / `done` carry no per-file UI signal.
+        // `uploaded` / `done` carry no per-file UI signal.
       }
     }
   }

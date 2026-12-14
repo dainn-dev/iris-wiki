@@ -16,8 +16,12 @@
     "successToast": "Tải lên hoàn tất: {{summary}}",
     "existsToast": "Tài liệu đã tồn tại, không thêm mới: {{summary}}",
     "incompleteToast": "Tải lên bị gián đoạn: không nhận được tín hiệu hoàn tất; làm mới để kiểm tra kết quả",
+    "progressUnavailable": "Không có tiến trình tải lên (máy chủ đã khởi động lại hoặc bản ghi đã hết hạn); kiểm tra mục Tài liệu để xem kết quả",
+    "conflict": "Đã có một lượt tải lên đang chạy cho knowledge base này",
     "note": "Tài liệu tải lên đi vào thư mục raw/ cục bộ và được biên dịch tự động vào KB; file vẫn nằm trên máy này",
-    "inProgress": "Đang tải lên và biên dịch…",
+    "checking": "Đang kiểm tra lượt tải lên đang chạy…",
+    "transferring": "Đang tải lên…",
+    "processing": "Đang biên dịch…",
     "dropzone": "Thả file vào đây, hoặc bấm để chọn",
     "dropzoneHint": "PDF / Word / Markdown / văn bản và hơn nữa; hỗ trợ chọn nhiều file",
     "progressHeading": "Tiến trình tải lên · {{count}}",
@@ -28,7 +32,8 @@
       "processing": "Đang biên dịch…",
       "added": "Đã thêm",
       "skipped": "Đã bỏ qua",
-      "failed": "Thất bại"
+      "failed": "Thất bại",
+      "unknown": "Không rõ"
     }
   },
   "docs": {

@@ -9,6 +9,7 @@ from agents.model_settings import ModelSettings
 
 from openkb.agent.tools import list_wiki_files, read_wiki_file
 from openkb.config import LlmCredentialBundle, resolve_model_settings
+from openkb.model_routing import litellm_model_id
 from openkb.schema import get_agents_md
 
 MAX_TURNS = 50
@@ -38,6 +39,10 @@ for quality issues that structural tools cannot detect.
 4. Read entity pages to check for contradictions, redundancy, coverage, and orphans.
 5. Produce a structured Markdown report listing issues found with references
    to the specific pages where each issue occurs.
+
+Never open source content to look up account or credential data. If you find
+such data in a wiki page, report only a safe link to the affected page, without
+quoting values, account details, or any secrets in the link or its label.
 
 Be thorough but concise. If the wiki is small or sparse, say so.
 If no issues are found in a category, say "None found."
@@ -93,11 +98,12 @@ def build_lint_agent(
     else:
         model_settings = resolve_model_settings(default_parallel_tool_calls=None)
 
+    model_id = litellm_model_id(model, gateway=bool(bundle and bundle.base_url))
     return Agent(
         name="wiki-linter",
         instructions=instructions,
         tools=[list_files, read_file],
-        model=f"litellm/{model}",
+        model=f"litellm/{model_id}",
         model_settings=ModelSettings(**model_settings),
     )
 

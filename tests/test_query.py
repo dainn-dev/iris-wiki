@@ -320,6 +320,22 @@ class TestBuildRunConfigFromBundle:
         assert run_config.model.model == "openai/deepseek-v4-flash"
         assert not run_config.model.model.startswith("litellm/")
 
+    def test_gateway_routes_raw_and_prefixed_ids_the_same_way(self):
+        from openkb.agent.query import build_run_config_from_bundle
+        from openkb.config import LlmCredentialBundle
+
+        bundle = LlmCredentialBundle(api_key="test", base_url="https://gateway.invalid/v1")
+        for model in ("cc/example-model", "openai/cc/example-model"):
+            run_config = build_run_config_from_bundle(model, bundle)
+            assert run_config.model.model == "openai/cc/example-model"
+
+    def test_without_gateway_keeps_provider(self):
+        from openkb.agent.query import build_run_config_from_bundle
+        from openkb.config import LlmCredentialBundle
+
+        run_config = build_run_config_from_bundle("anthropic/example-model", LlmCredentialBundle())
+        assert run_config.model.model == "anthropic/example-model"
+
 
 def test_chat_session_agent_has_write_file(tmp_path):
     from openkb.agent.chat import build_chat_session_agent

@@ -93,6 +93,8 @@ interface NavState {
   commandId?: string | null
   cmd?: string | null
   kbId?: string
+  /** Model picked on Home's composer before the session existed, if any. */
+  model?: string
 }
 
 /** The side panel that renders a clicked `read_file` source's real page. */
@@ -498,6 +500,7 @@ export default function ChatSession() {
     if (id !== "new" || startedRef.current || (!st?.text && !st?.commandId)) return
     startedRef.current = true
     setKb(st.kbId ?? "")
+    if (st.model) setModel(st.model)
     const command = st.commandId ? slashCommands.find((c) => c.id === st.commandId) ?? null : null
     const text = st.text ?? ""
     setMsgs([{ id: nid(), role: "user", text, command: command?.cmd }])

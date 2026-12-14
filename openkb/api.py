@@ -15,20 +15,19 @@ from dotenv import load_dotenv
 from fastapi import (
     Depends,
     FastAPI,
-    File,
-    Form,
     HTTPException,
     Query,
     Request,
-    UploadFile,
     status,
 )
 from fastapi.responses import FileResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
+from openkb.add_service import UploadRegistry
 from openkb.agent.chat import build_chat_session_agent, iter_chat_turn_events
 from openkb.agent.chat_session import delete_session, list_sessions, load_session
 from openkb.agent.query import build_run_config_from_bundle, run_query
+from openkb.api_add_router import add_router
 from openkb.api_config import apply_kb_config_patch, read_kb_config
 from openkb.api_config_router import config_router
 from openkb.api_connectors_router import connectors_router
@@ -41,12 +40,8 @@ from openkb.api_helpers import (
     _iter_skill,
     _load_or_create_session,
     _mount_web_ui,
-    _parse_stream_form,
-    _reserve_add_uploads,
     _resolve_kb,
-    _run_add_uploads,
     _save_query_answer,
-    _stream_add_uploads,
     _stream_chat,
     _stream_deck,
     _stream_query,
@@ -54,13 +49,11 @@ from openkb.api_helpers import (
     _stream_remove,
     _stream_skill,
     _stream_watch_events,
-    _write_add_uploads,
     require_bearer_token,
 )
 from openkb.api_kbs import _list_knowledge_bases
 from openkb.api_kbs_router import kbs_router
 from openkb.api_models import (
-    AddResponse,
     ChatRequest,
     ChatResponse,
     ChatSessionDeleteRequest,
@@ -129,6 +122,7 @@ def create_app() -> FastAPI:
 
     registry = WatchRegistry()
     gdrive_registry = GDriveSyncRegistry()
+    upload_registry = UploadRegistry()
 
     # Per-KB asyncio locks for async mutation endpoints (lint/recompile).
     # kb_ingest_lock tracks reentrancy in threading.local, but the event loop
@@ -164,11 +158,14 @@ def create_app() -> FastAPI:
         finally:
             registry.stop_all()
             gdrive_registry.stop_all()
+            await upload_registry.wait_for_jobs()
 
     app = FastAPI(title="OpenKB API", lifespan=lifespan)
     app.state.gdrive_registry = gdrive_registry
+    app.state.upload_registry = upload_registry
 
     _configure_cors(app)
+    app.include_router(add_router)
     app.include_router(graph_router)
     app.include_router(output_router)
     app.include_router(config_router)
@@ -246,34 +243,6 @@ def create_app() -> FastAPI:
             env_written=EnvWritten(**result["env_written"]),
             message=str(result["message"]),
         )
-
-    @app.post("/api/v1/add", response_model=AddResponse)
-    async def add_endpoint(
-        kb: str = Form(...),
-        stream: str = Form("true"),
-        files: list[UploadFile] = File(default=[]),
-        _: None = Depends(require_bearer_token),
-    ) -> Any:
-        resolved_kb_dir = _resolve_kb(kb)
-        bundle = resolve_credential_bundle(resolved_kb_dir)
-        if not files:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="No files uploaded.",
-            )
-        # Reserve unique raw paths under the lock so concurrent same-name
-        # uploads cannot race on _unique_raw_path and overwrite each other,
-        # then stream the bodies outside it so a large or slow upload does not
-        # block other same-KB mutations (lint/recompile/other adds).
-        async with _kb_mutation_lock(kb):
-            reserved = _reserve_add_uploads(resolved_kb_dir, files)
-        saved_uploads = await _write_add_uploads(reserved, files)
-        if _parse_stream_form(stream):
-            return StreamingResponse(
-                _stream_add_uploads(kb, resolved_kb_dir, saved_uploads, bundle=bundle),
-                media_type="text/event-stream",
-            )
-        return await _run_add_uploads(kb, resolved_kb_dir, saved_uploads, bundle=bundle)
 
     @app.post("/api/v1/query", response_model=QueryResponse)
     async def query_endpoint(

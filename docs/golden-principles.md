@@ -10,6 +10,13 @@ promote it into a lint (see `tests/test_file_size.py` for the pattern).
   `openkb/frontmatter.py`, config via `openkb/config.py`) at the edge. Never build
   on guessed shapes.
 
+- **Link to credential documents without exposing their contents.** Query and
+  chat agents must not fetch source content to look up account or credential
+  data; they should return only an existing safe source link or summary
+  wikilink. Compiler and lint prompts must not reproduce credential values.
+  These prompt rules are not access control or a pre-ingestion filter. Keep
+  secret-bearing documents out of automated ingestion and in restricted storage.
+
 ## Reuse
 - **Prefer shared utilities over hand-rolled helpers** so invariants stay
   centralized. Check `openkb/` for an existing helper before writing a new one.

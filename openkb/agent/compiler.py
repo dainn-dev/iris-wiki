@@ -38,6 +38,7 @@ from openkb.config import (
 )
 from openkb.lint import list_existing_wiki_targets, strip_ghost_wikilinks
 from openkb.locks import atomic_write_text
+from openkb.model_routing import litellm_model_id
 from openkb.schema import INDEX_SEED, get_agents_md
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,14 @@ You are OpenKB's wiki compilation agent for a personal knowledge base.
 
 Write all content in {language} language.
 Use [[wikilinks]] to connect related pages (e.g. [[concepts/attention]]).
+
+## Credentials
+Never extract account or credential data (such as account lists, passwords,
+API keys, tokens, private keys, or credential-bearing connection strings) into
+any generated field or page, including titles, descriptions, and metadata.
+Omit the values and point to the existing source reference using a non-sensitive
+label. Do not invent a link, reproduce a secret-bearing URL, or embed an image
+that exposes these details. This rule also applies when updating existing pages.
 """
 
 _SUMMARY_USER = """\
@@ -417,6 +426,7 @@ def _llm_call(
     if bundle is not None:
         kwargs.setdefault("api_key", bundle.api_key)
         kwargs.setdefault("base_url", bundle.base_url)
+    model = litellm_model_id(model, gateway=bool(kwargs.get("base_url") or kwargs.get("api_base")))
     logger.debug("LLM request [%s]:\n%s", step_name, _fmt_messages(messages))
     if kwargs:
         logger.debug("LLM kwargs [%s]: %s", step_name, kwargs)
@@ -460,6 +470,7 @@ async def _llm_call_async(
     if bundle is not None:
         kwargs.setdefault("api_key", bundle.api_key)
         kwargs.setdefault("base_url", bundle.base_url)
+    model = litellm_model_id(model, gateway=bool(kwargs.get("base_url") or kwargs.get("api_base")))
     logger.debug("LLM request [%s]:\n%s", step_name, _fmt_messages(messages))
     if kwargs:
         logger.debug("LLM kwargs [%s]: %s", step_name, kwargs)

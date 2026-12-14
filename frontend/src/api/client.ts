@@ -67,8 +67,7 @@ export class ApiError extends Error {
   }
 }
 
-interface FetchOpts {
-  method?: string
+interface FetchOpts extends Pick<RequestInit, "method" | "signal" | "cache"> {
   body?: unknown
 }
 
@@ -83,6 +82,8 @@ export async function apiFetch<T>(path: string, opts: FetchOpts = {}): Promise<T
     method: opts.method ?? (opts.body !== undefined ? "POST" : "GET"),
     headers,
     body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    signal: opts.signal,
+    cache: opts.cache,
   })
 
   if (res.status === 401) unauthorizedHandler?.()

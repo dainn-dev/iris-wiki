@@ -1,0 +1,307 @@
+"""App-local upload jobs; request handlers stage bytes, then observe detached work."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import time
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any, AsyncIterator
+from uuid import uuid4
+
+from fastapi import HTTPException, UploadFile, status
+from starlette.concurrency import run_in_threadpool
+
+from openkb.api_models import (
+    AddCounts,
+    AddFileItem,
+    AddProgressFile,
+    AddProgressSnapshot,
+    AddResponse,
+)
+from openkb.cli import SUPPORTED_EXTENSIONS, _add_for_api
+from openkb.config import LlmCredentialBundle, resolve_credential_bundle
+
+logger = logging.getLogger(__name__)
+
+UPLOAD_CHUNK_BYTES = 1024 * 1024
+MAX_UPLOAD_FILE_BYTES = int(os.environ.get("OPENKB_MAX_UPLOAD_FILE_BYTES", str(100 * 1024 * 1024)))
+MAX_UPLOAD_REQUEST_BYTES = int(
+    os.environ.get("OPENKB_MAX_UPLOAD_REQUEST_BYTES", str(500 * 1024 * 1024))
+)
+
+
+def _safe_upload_name(filename: str | None) -> str:
+    name = Path(filename or "").name
+    if not name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file is missing a filename.",
+        )
+    return name
+
+
+def _reserve_upload_path(raw_dir: Path, upload: UploadFile) -> tuple[Path, str]:
+    """Validate the file type, then reserve a path without overwriting raw files."""
+    original_name = _safe_upload_name(upload.filename)
+    suffix = Path(original_name).suffix.lower()
+    if suffix not in SUPPORTED_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Unsupported file type: {suffix}. "
+                f"Supported: {', '.join(sorted(SUPPORTED_EXTENSIONS))}"
+            ),
+        )
+    saved_path = raw_dir / original_name
+    stem, original_suffix = saved_path.stem, saved_path.suffix
+    counter = 1
+    while True:
+        try:
+            saved_path.touch(exist_ok=False)
+        except FileExistsError:
+            saved_path = raw_dir / f"{stem}-{counter}{original_suffix}"
+            counter += 1
+        else:
+            return saved_path, original_name
+
+
+async def _write_upload(
+    saved_path: Path,
+    upload: UploadFile,
+    request_bytes_so_far: int,
+) -> int:
+    """Copy a request-owned upload into its reserved raw path, enforcing limits."""
+    try:
+        file_bytes = 0
+        with saved_path.open("wb") as handle:
+            while chunk := await upload.read(UPLOAD_CHUNK_BYTES):
+                file_bytes += len(chunk)
+                request_bytes = request_bytes_so_far + file_bytes
+                if file_bytes > MAX_UPLOAD_FILE_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(f"Uploaded file exceeds limit of {MAX_UPLOAD_FILE_BYTES} bytes."),
+                    )
+                if request_bytes > MAX_UPLOAD_REQUEST_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            f"Upload request exceeds limit of {MAX_UPLOAD_REQUEST_BYTES} bytes."
+                        ),
+                    )
+                handle.write(chunk)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Upload save failed: {exc}",
+        ) from exc
+    finally:
+        await upload.close()
+    return file_bytes
+
+
+async def _add_saved_file(
+    kb_dir: Path, saved_path: Path, original_name: str, *, bundle: LlmCredentialBundle
+) -> AddFileItem:
+    result = await run_in_threadpool(_add_for_api, saved_path, kb_dir, bundle=bundle)
+    item = AddFileItem(**result.__dict__)
+    item.original_name = original_name
+    if item.status == "skipped":
+        saved_path.unlink(missing_ok=True)
+        item.saved_path = None
+    return item
+
+
+# Retain the latest terminal snapshot per KB for reopening the progress dialog.
+# Bound both its lifetime and the number of retained KBs independently of active jobs.
+_TERMINAL_TTL_SECONDS = 3600
+_MAX_TERMINAL_SNAPSHOTS = 64
+
+
+class UploadJob:
+    def __init__(self, names: list[str], *, stream: bool) -> None:
+        self.progress = AddProgressSnapshot(
+            id=uuid4().hex,
+            started_at=time.time(),
+            files=[AddProgressFile(name=name) for name in names],
+        )
+        # Only the initiating SSE response consumes these frames. Status reads
+        # the snapshot instead. The multipart file limit also bounds the frames.
+        self._events: list[tuple[str, dict[str, Any]]] | None = [] if stream else None
+        self._changed = asyncio.Event()
+        self.task: asyncio.Task[AddResponse | Exception]
+
+    def emit(self, event: str, data: dict[str, Any]) -> None:
+        if self._events is not None:
+            self._events.append((event, data))
+            self._changed.set()
+
+    async def events(self) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        events = self._events
+        assert events is not None
+        cursor = 0
+        while True:
+            while cursor < len(events):
+                event, data = events[cursor]
+                cursor += 1
+                yield event, data
+                if event == "done":
+                    return
+            self._changed.clear()
+            await self._changed.wait()
+
+    async def result(self) -> AddResponse:
+        # Cancellation of a non-streaming request cancels only its wait.
+        outcome = await asyncio.shield(self.task)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    def counts(self) -> AddCounts:
+        return AddCounts(
+            added_count=sum(file.status == "added" for file in self.progress.files),
+            skipped_count=sum(file.status == "skipped" for file in self.progress.files),
+            failed_count=sum(file.status == "failed" for file in self.progress.files),
+        )
+
+
+class UploadRegistry:
+    """One upload per resolved KB path; only accessed on the app's event loop."""
+
+    def __init__(self) -> None:
+        self._staging: set[Path] = set()
+        self._running: dict[Path, UploadJob] = {}
+        self._finished: OrderedDict[Path, tuple[float, AddProgressSnapshot]] = OrderedDict()
+        # Paths with a KB-lifecycle operation (delete) in flight. Set BEFORE
+        # checking/stopping anything else so a new add POST that arrives mid-delete
+        # also gets 409, instead of racing a detached upload worker against rmtree.
+        self._blocked: set[Path] = set()
+
+    def block_new(self, kb_dir: Path) -> None:
+        if kb_dir in self._staging or kb_dir in self._running:
+            raise HTTPException(status_code=409, detail="An upload is already running for this KB.")
+        if kb_dir in self._blocked:
+            raise HTTPException(status_code=409, detail="This KB is already being deleted.")
+        self._blocked.add(kb_dir)
+
+    def allow_new(self, kb_dir: Path) -> None:
+        self._blocked.discard(kb_dir)
+
+    def discard(self, kb_dir: Path) -> None:
+        """Drop any terminal snapshot for ``kb_dir`` (e.g. after a successful delete)."""
+        self._finished.pop(kb_dir, None)
+
+    async def accept(
+        self, kb: str, kb_dir: Path, files: list[UploadFile], *, stream: bool
+    ) -> UploadJob:
+        if kb_dir in self._blocked:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "kb_deleting", "message": "This KB is being deleted."},
+            )
+        if kb_dir in self._staging or kb_dir in self._running:
+            raise HTTPException(status_code=409, detail="An upload is already running for this KB.")
+        if not files:
+            raise HTTPException(status_code=400, detail="No files uploaded.")
+
+        # Claim before touching raw/ and release on all pre-acceptance failures.
+        # No request-owned UploadFile reaches the detached worker.
+        self._staging.add(kb_dir)
+        saved: list[tuple[Path, str]] = []
+        try:
+            bundle = resolve_credential_bundle(kb_dir)
+            raw_dir = kb_dir / "raw"
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            for upload in files:
+                saved.append(_reserve_upload_path(raw_dir, upload))
+            request_bytes = 0
+            for (path, _), upload in zip(saved, files):
+                request_bytes += await _write_upload(path, upload, request_bytes)
+            job = UploadJob([name for _, name in saved], stream=stream)
+            job.task = asyncio.create_task(self._run(job, kb, kb_dir, saved, bundle))
+            self._running[kb_dir] = job
+            self._finished.pop(kb_dir, None)
+            return job
+        except BaseException:
+            for path, _ in saved:
+                path.unlink(missing_ok=True)
+            raise
+        finally:
+            self._staging.remove(kb_dir)
+
+    async def _run(
+        self,
+        job: UploadJob,
+        kb: str,
+        kb_dir: Path,
+        saved: list[tuple[Path, str]],
+        bundle: LlmCredentialBundle,
+    ) -> AddResponse | Exception:
+        progress = job.progress
+        job.emit(
+            "start", {"endpoint": "add", "kb": kb, "file_count": len(saved), "job_id": progress.id}
+        )
+        items: list[AddFileItem] = []
+        try:
+            for index, (path, name) in enumerate(saved):
+                payload = {"original_name": name, "saved_path": str(path)}
+                job.emit("uploaded", payload)
+                progress.files[index].status = "processing"
+                job.emit("file_start", payload)
+                item = await _add_saved_file(kb_dir, path, name, bundle=bundle)
+                # Validate the progress state without changing the legacy result schema.
+                progress.files[index] = AddProgressFile.model_validate(
+                    {"name": name, "status": item.status, "message": item.message}
+                )
+                items.append(item)
+                job.emit("file_done", item.model_dump())
+            progress.result = job.counts()
+            result = AddResponse(kb=kb, files=items, **progress.result.model_dump())
+            progress.phase = "done"
+            job.emit("final", result.model_dump())
+            return result
+        except Exception as exc:
+            # Preserve the old stream/JSON failure behavior. The status endpoint
+            # does not need exception details (which can contain local paths).
+            logger.exception("Upload job %s failed", progress.id)
+            progress.error = "Upload processing failed (see server logs)."
+            progress.phase = "error"
+            for file in progress.files[len(items) :]:
+                file.status = "failed"
+                file.message = progress.error
+            progress.result = job.counts()
+            message = exc.detail if isinstance(exc, HTTPException) else f"Add failed: {exc}"
+            job.emit("error", {"message": message})
+            return exc
+        finally:
+            progress.finished_at = time.time()
+            self._finished[kb_dir] = (time.monotonic(), progress)
+            del self._running[kb_dir]
+            self._prune()
+            job.emit("done", {})
+
+    def _prune(self) -> None:
+        cutoff = time.monotonic() - _TERMINAL_TTL_SECONDS
+        while self._finished:
+            completed_at, _ = next(iter(self._finished.values()))
+            if completed_at > cutoff and len(self._finished) <= _MAX_TERMINAL_SNAPSHOTS:
+                break
+            self._finished.popitem(last=False)
+
+    def snapshot(self, kb_dir: Path) -> AddProgressSnapshot | None:
+        self._prune()
+        job = self._running.get(kb_dir)
+        if job is not None:
+            return job.progress.model_copy(deep=True)
+        finished = self._finished.get(kb_dir)
+        return finished[1] if finished is not None else None
+
+    async def wait_for_jobs(self) -> None:
+        # Lifespan shutdown happens after the server has stopped accepting requests.
+        for job in list(self._running.values()):
+            await asyncio.shield(job.task)

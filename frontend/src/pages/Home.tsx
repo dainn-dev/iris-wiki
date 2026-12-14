@@ -3,7 +3,7 @@ import { useLocation, useNavigate } from "react-router"
 import { useTranslation, Trans } from "react-i18next"
 import { ArrowRight, Clock, Trash2 } from "lucide-react"
 import ChatInput, { type SlashCommand } from "@/components/ChatInput"
-import { listKbs, type KbSummary } from "@/api/kb"
+import { getKbConfig, listKbs, type KbSummary } from "@/api/kb"
 import { deleteSession, listSessions, type ChatSessionItem } from "@/api/chat"
 import { cn } from "@/lib/utils"
 
@@ -29,6 +29,26 @@ export default function Home() {
   const [kbs, setKbs] = useState<KbSummary[]>([])
   const [kbId, setKbId] = useState<string>(location.state?.kbId ?? "")
   const [recent, setRecent] = useState<RecentSession[]>([])
+  const [modelOverride, setModelOverride] = useState("")
+  const [defaultModel, setDefaultModel] = useState<{ kb: string; model: string } | null>(null)
+
+  useEffect(() => {
+    if (!kbId) return
+    let cancelled = false
+    void getKbConfig(kbId)
+      .then((config) => {
+        if (!cancelled) setDefaultModel({ kb: kbId, model: config.model })
+      })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [kbId])
+
+  const changeKb = (nextKb: string) => {
+    if (nextKb === kbId) return
+    setModelOverride("")
+    setDefaultModel(null)
+    setKbId(nextKb)
+  }
 
   useEffect(() => {
     let cancelled = false
@@ -65,7 +85,7 @@ export default function Home() {
     // A selected command may carry no text (e.g. `/visualize` takes no args).
     if (!kbId || (!text.trim() && !command)) return
     navigate("/chat/new", {
-      state: { text, commandId: command?.id ?? null, cmd: command?.cmd ?? null, kbId },
+      state: { text, commandId: command?.id ?? null, cmd: command?.cmd ?? null, kbId, model: modelOverride || undefined },
     })
   }
 
@@ -162,7 +182,14 @@ export default function Home() {
       {/* 底部：输入框（钉底，斜杠菜单向上弹有干净空间）+ tagline footer */}
       <div className="shrink-0 border-t border-[hsl(var(--glass-border))] glass-2">
         <div className="max-w-[1100px] mx-auto px-6 lg:px-8 pt-2.5 pb-2">
-          <ChatInput kbId={kbId} onKbChange={setKbId} onSend={send} autoFocus />
+          <ChatInput
+            kbId={kbId}
+            onKbChange={changeKb}
+            onSend={send}
+            model={modelOverride || (defaultModel?.kb === kbId ? defaultModel.model : "")}
+            onModelChange={setModelOverride}
+            autoFocus
+          />
           <p className="mt-2 text-center text-[11px] text-muted-foreground/70">
             {t("tagline")}
           </p>

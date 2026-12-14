@@ -504,8 +504,8 @@ def test_add_endpoint_rejects_unsupported_extension(monkeypatch, kb_dir):
 def test_add_endpoint_rejects_oversized_file(monkeypatch, kb_dir):
     client = _client(monkeypatch)
     kb = _use_named_kb(monkeypatch, kb_dir)
-    monkeypatch.setattr("openkb.api_helpers.MAX_UPLOAD_FILE_BYTES", 4)
-    monkeypatch.setattr("openkb.api_helpers.MAX_UPLOAD_REQUEST_BYTES", 100)
+    monkeypatch.setattr("openkb.add_service.MAX_UPLOAD_FILE_BYTES", 4)
+    monkeypatch.setattr("openkb.add_service.MAX_UPLOAD_REQUEST_BYTES", 100)
 
     response = client.post(
         "/api/v1/add",
@@ -522,8 +522,8 @@ def test_add_endpoint_rejects_oversized_file(monkeypatch, kb_dir):
 def test_add_endpoint_rejects_oversized_aggregate_request(monkeypatch, kb_dir):
     client = _client(monkeypatch)
     kb = _use_named_kb(monkeypatch, kb_dir)
-    monkeypatch.setattr("openkb.api_helpers.MAX_UPLOAD_FILE_BYTES", 10)
-    monkeypatch.setattr("openkb.api_helpers.MAX_UPLOAD_REQUEST_BYTES", 8)
+    monkeypatch.setattr("openkb.add_service.MAX_UPLOAD_FILE_BYTES", 10)
+    monkeypatch.setattr("openkb.add_service.MAX_UPLOAD_REQUEST_BYTES", 8)
 
     response = client.post(
         "/api/v1/add",
@@ -553,7 +553,7 @@ def test_add_endpoint_uploads_and_adds_single_file(monkeypatch, kb_dir):
         calls.append((path, target_kb))
         return AddFileResult(path.name, str(path), "added", f"{path.name} added to knowledge base.")
 
-    monkeypatch.setattr("openkb.api_helpers._add_for_api", fake_add)
+    monkeypatch.setattr("openkb.add_service._add_for_api", fake_add)
 
     response = client.post(
         "/api/v1/add",
@@ -636,7 +636,7 @@ def test_add_endpoint_uploads_and_adds_multiple_files(monkeypatch, kb_dir):
             f"{path.name} added to knowledge base.",
         )
 
-    monkeypatch.setattr("openkb.api_helpers._add_for_api", fake_add)
+    monkeypatch.setattr("openkb.add_service._add_for_api", fake_add)
 
     response = client.post(
         "/api/v1/add",
@@ -686,7 +686,7 @@ def test_add_endpoint_uses_unique_raw_filename(monkeypatch, kb_dir):
     def fake_add(path, target_kb, **kwargs):
         return AddFileResult(path.name, str(path), "added", f"{path.name} added to knowledge base.")
 
-    monkeypatch.setattr("openkb.api_helpers._add_for_api", fake_add)
+    monkeypatch.setattr("openkb.add_service._add_for_api", fake_add)
 
     response = client.post(
         "/api/v1/add",
@@ -715,7 +715,7 @@ def test_add_endpoint_removes_skipped_upload(monkeypatch, kb_dir):
         skipped_path = path
         return AddFileResult(path.name, None, "skipped", "Already in knowledge base: paper.md")
 
-    monkeypatch.setattr("openkb.api_helpers._add_for_api", fake_add)
+    monkeypatch.setattr("openkb.add_service._add_for_api", fake_add)
 
     response = client.post(
         "/api/v1/add",
@@ -745,7 +745,7 @@ def test_add_endpoint_streams_events(monkeypatch, kb_dir):
     def fake_add(path, target_kb, **kwargs):
         return AddFileResult(path.name, str(path), "added", f"{path.name} added to knowledge base.")
 
-    monkeypatch.setattr("openkb.api_helpers._add_for_api", fake_add)
+    monkeypatch.setattr("openkb.add_service._add_for_api", fake_add)
 
     response = client.post(
         "/api/v1/add",

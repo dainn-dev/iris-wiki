@@ -44,16 +44,26 @@ async def delete_kb_endpoint(
     # and recreate .openkb after the delete, breaking a later re-init with
     # "already initialized".
     registry = getattr(raw_request.app.state, "gdrive_registry", None)
-    if registry is not None:
-        await run_in_threadpool(registry.stop, request.kb, persist_enabled=False)
+    uploads = getattr(raw_request.app.state, "upload_registry", None)
+    canonical_dir = kb_dir.resolve()
+    if uploads is not None:
+        uploads.block_new(canonical_dir)
     try:
-        await run_in_threadpool(delete_kb, kb_dir)
-    except ValueError as exc:  # resolved to an existing path that is not a KB
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except FileNotFoundError:
-        pass  # a concurrent delete already removed it — idempotent success
-    except OSError as exc:  # rmtree failed (permission/disk; a still-open file on Windows)
-        raise HTTPException(
-            status_code=500, detail=f"Failed to delete the knowledge base: {exc}"
-        ) from exc
+        if registry is not None:
+            await run_in_threadpool(registry.stop, request.kb, persist_enabled=False)
+        try:
+            await run_in_threadpool(delete_kb, kb_dir)
+        except ValueError as exc:  # resolved to an existing path that is not a KB
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError:
+            pass  # a concurrent delete already removed it — idempotent success
+        except OSError as exc:  # rmtree failed (e.g. permission/disk)
+            raise HTTPException(
+                status_code=500, detail=f"Failed to delete the knowledge base: {exc}"
+            ) from exc
+        if uploads is not None:
+            uploads.discard(canonical_dir)
+    finally:
+        if uploads is not None:
+            uploads.allow_new(canonical_dir)
     return KbDeleteResponse(deleted=True, kb=request.kb, path=str(kb_dir))

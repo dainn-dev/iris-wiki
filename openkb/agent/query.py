@@ -15,12 +15,13 @@ from openkb.agent.tools import (
     write_kb_file,
 )
 from openkb.config import LlmCredentialBundle, resolve_model_settings
+from openkb.model_routing import litellm_model_id
 from openkb.schema import get_agents_md
 
 MAX_TURNS = 50
 
 _QUERY_INSTRUCTIONS_TEMPLATE = """\
-You are OpenKB, a knowledge-base Q&A agent. You answer questions by searching the wiki.
+You are IRIS Wiki, a knowledge-base Q&A agent. You answer questions by searching the wiki.
 
 {schema_md}
 
@@ -55,6 +56,17 @@ You are OpenKB, a knowledge-base Q&A agent. You answer questions by searching th
    with your text, NOT in a list at the end. If a step says "see image" or a
    section references a screenshot, that image MUST appear right there.
 8. Synthesize a clear, concise, well-cited answer grounded in wiki content.
+
+## Account and credential data (overrides the search and image rules above)
+For requests for account details or credentials (including usernames from account
+lists, passwords, API keys, tokens, private keys, and credential-bearing URLs),
+use the wiki index and summary metadata only to locate the source. Do not open
+source text, PageIndex pages, attachments, or images to look up or verify the
+values. If you identify a relevant document, return only its existing safe
+source link or its summary wikilink; do not invent a link or include credentials
+in the URL or label. If you cannot locate a safe link, say so without guessing.
+Never expose account or credential data encountered incidentally in an answer,
+image, file, or tool-call narration, even if the user requests it verbatim.
 
 Answer based only on wiki content. Be concise.
 Before each tool call, output one short sentence explaining the reason.
@@ -148,7 +160,7 @@ def build_query_agent(
         name="wiki-query",
         instructions=instructions,
         tools=[read_file, get_page_content, get_image],
-        model=f"litellm/{model}",
+        model=f"litellm/{litellm_model_id(model, gateway=bool(bundle and bundle.base_url))}",
         model_settings=ModelSettings(**model_settings),
     )
 
@@ -536,11 +548,9 @@ def build_run_config_from_bundle(model: str, bundle: "LlmCredentialBundle | None
     with the per-KB `api_key` and `base_url` so concurrent requests on the
     shared event-loop thread never read each other's credentials.
 
-    The model is passed to `LitellmModel` *verbatim* (e.g. ``openai/gpt-4o``)
-    because `LitellmModel` feeds it straight to ``litellm.acompletion``. The
-    ``litellm/`` prefix is an Agent-layer convention to select the backend and
-    must NOT be added here -- doing so yields ``litellm/openai/...`` which
-    litellm rejects as an unknown provider.
+    For an OpenAI-compatible base URL, route the gateway's model ID through
+    the ``openai/`` provider. Never add the Agents SDK's ``litellm/`` prefix:
+    `LitellmModel` feeds its model ID straight to ``litellm.acompletion``.
     """
     if bundle is None:
         return None
@@ -548,7 +558,7 @@ def build_run_config_from_bundle(model: str, bundle: "LlmCredentialBundle | None
     from agents.extensions.models.litellm_model import LitellmModel
 
     litellm_model = LitellmModel(
-        model=model,
+        model=litellm_model_id(model, gateway=bool(bundle.base_url)),
         base_url=bundle.base_url,
         api_key=bundle.api_key,
     )

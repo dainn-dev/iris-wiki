@@ -10,10 +10,9 @@ import time
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, UploadFile, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 from starlette.staticfiles import StaticFiles
 
@@ -25,8 +24,6 @@ from openkb.agent.query import (
     iter_agent_response_events,
 )
 from openkb.api_models import (
-    AddFileItem,
-    AddResponse,
     ChatRequest,
     DeckRequest,
     QueryRequest,
@@ -35,8 +32,6 @@ from openkb.api_models import (
     SkillRequest,
 )
 from openkb.cli import (
-    SUPPORTED_EXTENSIONS,
-    _add_for_api,
     initialize_kb,
     iter_recompile,
     run_remove_for_api,
@@ -52,11 +47,6 @@ from openkb.log import append_log
 from openkb.watch_service import WatchRegistry
 
 security = HTTPBearer(auto_error=False)
-UPLOAD_CHUNK_BYTES = 1024 * 1024
-MAX_UPLOAD_FILE_BYTES = int(os.environ.get("OPENKB_MAX_UPLOAD_FILE_BYTES", str(100 * 1024 * 1024)))
-MAX_UPLOAD_REQUEST_BYTES = int(
-    os.environ.get("OPENKB_MAX_UPLOAD_REQUEST_BYTES", str(500 * 1024 * 1024))
-)
 
 
 def _configure_cors(app: FastAPI) -> None:
@@ -175,223 +165,6 @@ def _init_kb_for_api(
 
 def _save_query_answer(kb_dir: Path, question: str, answer: str) -> Path | None:
     return save_exploration(kb_dir, question, answer)
-
-
-def _parse_stream_form(value: str | bool | None) -> bool:
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return True
-    return value.strip().lower() not in {"false", "0", "no", "off"}
-
-
-def _safe_upload_name(filename: str | None) -> str:
-    name = Path(filename or "").name
-    if not name:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Uploaded file is missing a filename.",
-        )
-    return name
-
-
-def _unique_raw_path(raw_dir: Path, filename: str) -> Path:
-    candidate = raw_dir / filename
-    if not candidate.exists():
-        return candidate
-
-    stem = candidate.stem
-    suffix = candidate.suffix
-    counter = 1
-    while True:
-        candidate = raw_dir / f"{stem}-{counter}{suffix}"
-        if not candidate.exists():
-            return candidate
-        counter += 1
-
-
-def _reserve_upload_path(raw_dir: Path, upload: UploadFile) -> tuple[Path, str]:
-    """Validate an upload's name/type and reserve a unique raw path for it.
-
-    Synchronous and fast: allocates via :func:`_unique_raw_path` and creates an
-    empty placeholder so a concurrent reservation sees the name as taken. The
-    caller holds the per-KB mutation lock for this step alone — never for the
-    (potentially slow) body transfer in :func:`_write_upload`.
-    """
-    original_name = _safe_upload_name(upload.filename)
-    suffix = Path(original_name).suffix.lower()
-    if suffix not in SUPPORTED_EXTENSIONS:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"Unsupported file type: {suffix}. "
-                f"Supported: {', '.join(sorted(SUPPORTED_EXTENSIONS))}"
-            ),
-        )
-    saved_path = _unique_raw_path(raw_dir, original_name)
-    saved_path.touch()
-    return saved_path, original_name
-
-
-async def _write_upload(
-    saved_path: Path,
-    upload: UploadFile,
-    request_bytes_so_far: int,
-) -> int:
-    """Stream an upload's body into its already-reserved path.
-
-    Runs outside the per-KB mutation lock so a large or slow upload does not
-    block other same-KB mutations (lint/recompile/other adds). Returns the
-    bytes written; unlinks the (placeholder) file on failure.
-    """
-    try:
-        file_bytes = 0
-        with saved_path.open("wb") as handle:
-            while chunk := await upload.read(UPLOAD_CHUNK_BYTES):
-                file_bytes += len(chunk)
-                request_bytes = request_bytes_so_far + file_bytes
-                if file_bytes > MAX_UPLOAD_FILE_BYTES:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=(f"Uploaded file exceeds limit of {MAX_UPLOAD_FILE_BYTES} bytes."),
-                    )
-                if request_bytes > MAX_UPLOAD_REQUEST_BYTES:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=(
-                            f"Upload request exceeds limit of {MAX_UPLOAD_REQUEST_BYTES} bytes."
-                        ),
-                    )
-                handle.write(chunk)
-    except Exception as exc:
-        saved_path.unlink(missing_ok=True)
-        if isinstance(exc, HTTPException):
-            raise
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Upload save failed: {exc}",
-        ) from exc
-    finally:
-        await upload.close()
-    return file_bytes
-
-
-def _summarize_add_results(kb: str, results: list[AddFileItem]) -> AddResponse:
-    return AddResponse(
-        kb=kb,
-        files=results,
-        added_count=sum(1 for item in results if item.status == "added"),
-        skipped_count=sum(1 for item in results if item.status == "skipped"),
-        failed_count=sum(1 for item in results if item.status == "failed"),
-    )
-
-
-def _model_payload(model: BaseModel) -> dict[str, Any]:
-    return model.model_dump()
-
-
-def _reserve_add_uploads(
-    kb_dir: Path,
-    files: list[UploadFile],
-) -> list[tuple[Path, str]]:
-    """Reserve a unique raw path (with a placeholder) for each upload.
-
-    Fast and synchronous so the caller can hold the per-KB mutation lock for
-    this step alone: that makes :func:`_unique_raw_path`'s ``exists()`` check
-    race-free against concurrent same-name uploads without serializing the
-    body transfers that follow in :func:`_write_add_uploads`.
-    """
-    raw_dir = kb_dir / "raw"
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    reserved: list[tuple[Path, str]] = []
-    try:
-        for upload in files:
-            reserved.append(_reserve_upload_path(raw_dir, upload))
-    except Exception:
-        for saved_path, _ in reserved:
-            saved_path.unlink(missing_ok=True)
-        raise
-    return reserved
-
-
-async def _write_add_uploads(
-    reserved: list[tuple[Path, str]],
-    files: list[UploadFile],
-) -> list[tuple[Path, str]]:
-    """Stream each upload's body into its reserved path, outside the lock.
-
-    ``reserved`` and ``files`` are parallel and in the same order (both come
-    from the same request). Returns ``reserved`` unchanged so callers keep the
-    ``(path, original_name)`` pairs; cleans up every reserved path on failure.
-    """
-    request_bytes = 0
-    try:
-        for (saved_path, _original), upload in zip(reserved, files):
-            request_bytes += await _write_upload(saved_path, upload, request_bytes)
-    except Exception:
-        for saved_path, _ in reserved:
-            saved_path.unlink(missing_ok=True)
-        raise
-    return reserved
-
-
-async def _run_add_uploads(
-    kb: str,
-    kb_dir: Path,
-    saved_uploads: list[tuple[Path, str]],
-    *,
-    bundle=None,
-) -> AddResponse:
-    results = []
-    for saved_path, original_name in saved_uploads:
-        results.append(await _add_saved_file(kb_dir, saved_path, original_name, bundle=bundle))
-    return _summarize_add_results(kb, results)
-
-
-async def _stream_add_uploads(
-    kb: str,
-    kb_dir: Path,
-    saved_uploads: list[tuple[Path, str]],
-    *,
-    bundle=None,
-) -> AsyncIterator[str]:
-    yield _sse(
-        "start",
-        {"endpoint": "add", "kb": kb, "file_count": len(saved_uploads)},
-    )
-    results: list[AddFileItem] = []
-    try:
-        for saved_path, original_name in saved_uploads:
-            yield _sse(
-                "uploaded",
-                {"original_name": original_name, "saved_path": str(saved_path)},
-            )
-            yield _sse(
-                "file_start",
-                {"original_name": original_name, "saved_path": str(saved_path)},
-            )
-            item = await _add_saved_file(kb_dir, saved_path, original_name, bundle=bundle)
-            results.append(item)
-            yield _sse("file_done", _model_payload(item))
-        final = _summarize_add_results(kb, results)
-        yield _sse("final", _model_payload(final))
-    except HTTPException as exc:
-        yield _sse("error", {"message": exc.detail})
-    except Exception as exc:
-        yield _sse("error", {"message": f"Add failed: {exc}"})
-    yield _sse("done", {})
-
-
-async def _add_saved_file(
-    kb_dir: Path, saved_path: Path, original_name: str, *, bundle=None
-) -> AddFileItem:
-    result = await run_in_threadpool(_add_for_api, saved_path, kb_dir, bundle=bundle)
-    item = AddFileItem(**result.__dict__)
-    item.original_name = original_name
-    if item.status == "skipped":
-        saved_path.unlink(missing_ok=True)
-        item.saved_path = None
-    return item
 
 
 def _load_or_create_session(kb_dir: Path, session_id: str | None) -> ChatSession:
