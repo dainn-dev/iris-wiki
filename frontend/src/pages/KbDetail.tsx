@@ -187,12 +187,13 @@ export default function KbDetail() {
     }
   }, [id, selectedPath])
 
-  /** Re-fetch the inventory (after an upload / recompile that changed docs). */
+  /** Re-fetch the inventory and invalidate the sidebar's cached document counts. */
   const refreshInventory = useCallback(async () => {
     try {
       const r = await getKbInventory(id)
       setInv(r)
       setInvError(null)
+      window.dispatchEvent(new CustomEvent('openkb:reload-kbs'))
     } catch (e) {
       setInvError(errMsg(e))
     }

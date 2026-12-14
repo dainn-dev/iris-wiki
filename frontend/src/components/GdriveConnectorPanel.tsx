@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react"
 import { useSearchParams } from "react-router"
-import { useTranslation } from "react-i18next"
-import { Cloud, FolderOpen, Loader2, Pause, Play, RefreshCw, Unplug } from "lucide-react"
+import { Trans, useTranslation } from "react-i18next"
+import { ChevronDown, Cloud, FolderOpen, Loader2, Pause, Play, RefreshCw, Unplug } from "lucide-react"
 import { toast } from "sonner"
 import { useGdriveSync } from "@/lib/gdrive-sync-context"
 import {
@@ -273,11 +273,43 @@ export default function GdriveConnectorPanel({
       </div>
 
       <Dialog open={saOpen} onOpenChange={setSaOpen}>
-        <DialogContent className="sm:max-w-lg">
+        <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>{t("connector.gdrive.saTitle")}</DialogTitle>
             <DialogDescription>{t("connector.gdrive.saDesc")}</DialogDescription>
           </DialogHeader>
+
+          <details className="group rounded-lg border border-[hsl(var(--glass-border))] px-3 py-2 text-[12.5px] text-muted-foreground [&_a]:text-accent-brand [&_a]:underline">
+            <summary className="flex cursor-pointer list-none items-center gap-1.5 font-medium text-foreground [&::-webkit-details-marker]:hidden">
+              <ChevronDown className="h-3.5 w-3.5 shrink-0 transition-transform group-open:rotate-180" />
+              {t("connector.gdrive.saHelpToggle")}
+            </summary>
+            <ol className="mt-2 list-decimal space-y-2 pl-4">
+              <li>
+                <Trans
+                  t={t}
+                  i18nKey="connector.gdrive.saHelpStep1"
+                  components={{
+                    cloud: <a href="https://console.cloud.google.com/" target="_blank" rel="noopener noreferrer" />,
+                    drive: <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank" rel="noopener noreferrer" />,
+                  }}
+                />
+              </li>
+              <li>
+                <Trans
+                  t={t}
+                  i18nKey="connector.gdrive.saHelpStep2"
+                  components={{
+                    accounts: <a href="https://console.cloud.google.com/iam-admin/serviceaccounts" target="_blank" rel="noopener noreferrer" />,
+                  }}
+                />
+              </li>
+              <li>{t("connector.gdrive.saHelpStep3")}</li>
+              <li>{t("connector.gdrive.saHelpStep4")}</li>
+            </ol>
+            <p className="mt-2 border-t border-[hsl(var(--glass-border))] pt-2">{t("connector.gdrive.saHelpSecurity")}</p>
+          </details>
+
           <textarea
             className={`${inputCls} min-h-36`}
             spellCheck={false}

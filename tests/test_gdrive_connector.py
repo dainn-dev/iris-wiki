@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -460,6 +463,33 @@ def test_sync_stream_auth_error_never_emits_success(monkeypatch, kb_dir, active)
     assert "private-provider-payload" not in response.text
     assert "final" not in [e for e, _ in events]
     assert events[-1] == ("done", {})
+
+
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [(404, "Check the folder ID"), (403, "denied access"), (503, "HTTP 503")],
+)
+def test_set_folder_reports_provider_errors(monkeypatch, kb_dir, status, message):
+    class FakeHttpError(Exception):
+        resp = SimpleNamespace(status=status)
+
+    monkeypatch.setitem(
+        sys.modules, "googleapiclient.errors", SimpleNamespace(HttpError=FakeHttpError)
+    )
+    drive = Mock()
+    drive.files.return_value.get.return_value.execute.side_effect = FakeHttpError(
+        "private-provider-payload"
+    )
+    monkeypatch.setattr("openkb.connectors.gdrive.build_service", lambda _: drive)
+    kb = _use_named_kb(monkeypatch, kb_dir)
+    response = _client(monkeypatch).post(
+        "/api/v1/connectors/gdrive/folder",
+        headers=_auth(),
+        json={"kb": kb, "folder_id": "example-folder"},
+    )
+    assert response.status_code == 400
+    assert message in response.json()["detail"]
+    assert "private-provider-payload" not in response.text
 
 
 def test_sync_stream_without_folder_reports_error(monkeypatch, kb_dir):

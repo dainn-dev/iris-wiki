@@ -274,11 +274,27 @@ def list_folders(kb_dir: Path, parent_id: str = "root") -> list[dict[str, str]]:
 
 def get_folder_name(kb_dir: Path, folder_id: str) -> str:
     service = build_service(kb_dir)
-    meta = (
-        service.files()
-        .get(fileId=folder_id, fields="id, name, mimeType", supportsAllDrives=True)
-        .execute()
-    )
+    from googleapiclient.errors import HttpError
+
+    try:
+        meta = (
+            service.files()
+            .get(fileId=folder_id, fields="id, name, mimeType", supportsAllDrives=True)
+            .execute()
+        )
+    except HttpError as exc:
+        status = exc.resp.status
+        if status == 404:
+            raise GdriveError(
+                "Drive folder not found. Check the folder ID and share the folder "
+                "with the connected account (client_email for a service account)."
+            ) from exc
+        if status == 403:
+            raise GdriveError(
+                "Google Drive denied access. Check that the Drive API is enabled "
+                "and the folder is shared with the connected account."
+            ) from exc
+        raise GdriveError(f"Google Drive folder lookup failed (HTTP {status}).") from exc
     if meta.get("mimeType") != FOLDER_MIME:
         raise GdriveError("The chosen Drive id is not a folder.")
     return str(meta.get("name") or folder_id)
