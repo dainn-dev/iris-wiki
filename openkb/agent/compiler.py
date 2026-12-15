@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 import unicodedata
+from collections.abc import Callable
 from pathlib import Path
 
 import litellm
@@ -435,7 +436,11 @@ def _llm_call(
     spinner.start()
     t0 = time.time()
 
-    response = litellm.completion(model=model, messages=messages, **kwargs)
+    try:
+        response = litellm.completion(model=model, messages=messages, **kwargs)
+    except BaseException:
+        spinner.stop()
+        raise
     content = response.choices[0].message.content or ""
     truncated = _warn_if_truncated(response, step_name, kwargs.get("max_tokens"))
 
@@ -520,10 +525,21 @@ async def _close_async_llm_clients() -> None:
     same loop that created them. Best-effort: never raises, so cleanup can't
     mask a real compilation error or break ingest.
     """
-    try:
-        await litellm.close_litellm_async_clients()
-    except Exception:
-        logger.debug("litellm async client cleanup failed", exc_info=True)
+    # LiteLLM's global cleanup closes clients on *all* loops. Concurrent
+    # upload workers own separate loops, so only retire this loop's entries.
+    cache = litellm.in_memory_llm_clients_cache
+    suffix = f"-{id(asyncio.get_running_loop())}"
+    for key, handler in cache.cache_dict.copy().items():
+        if not key.endswith(suffix):
+            continue
+        cache.delete_cache(key)
+        client = getattr(handler, "client", handler)
+        close = getattr(client, "aclose", None) or getattr(client, "close", None)
+        if close is not None and asyncio.iscoroutinefunction(close):
+            try:
+                await close()
+            except Exception:
+                logger.debug("litellm async client cleanup failed", exc_info=True)
 
 
 def _warn_if_truncated(response, step_name: str, max_tokens: int | None) -> bool:
@@ -1615,7 +1631,10 @@ async def _compile_concepts(
     rewrite_summary: bool = False,
     entity_types: list[str] | None = None,
     bundle=None,
-) -> None:
+    *,
+    defer_writes: bool = False,
+    page_bases: dict[Path, str | None] | None = None,
+) -> Callable[[], None] | None:
     """Shared Steps 2-4: concepts plan → generate/update → index.
 
     Uses ``_CONCEPTS_PLAN_USER`` to get a plan with create/update/related
@@ -1626,6 +1645,12 @@ async def _compile_concepts(
     wikilinks reflect the actual concept pages on disk.
     """
     source_file = f"summaries/{doc_name}.md"
+
+    def finish(apply: Callable[[], None]) -> Callable[[], None] | None:
+        if defer_writes:
+            return apply
+        apply()
+        return None
 
     # Effective entity types for this compile (config-driven; defaults to the
     # canonical enum when unset, keeping behavior byte-identical to today).
@@ -1682,6 +1707,11 @@ async def _compile_concepts(
             )
         _write_summary(wiki_dir, doc_name, cleaned, description=doc_brief)
 
+    def apply_summary_only() -> None:
+        if rewrite_summary:
+            _write_v1_summary_stripped()
+        _update_index(wiki_dir, doc_name, [], doc_brief=doc_brief, doc_type=doc_type)
+
     try:
         parsed = _parse_json(plan_raw)
     except (json.JSONDecodeError, ValueError) as exc:
@@ -1697,10 +1727,7 @@ async def _compile_concepts(
             f"no concept pages generated. See log (stderr) for details.\n"
         )
         sys.stdout.flush()
-        if rewrite_summary:
-            _write_v1_summary_stripped()
-        _update_index(wiki_dir, doc_name, [], doc_brief=doc_brief, doc_type=doc_type)
-        return
+        return finish(apply_summary_only)
 
     # Fallback: if LLM returns a flat list, treat all items as "create".
     # The new plan contract nests concepts under a "concepts" key alongside
@@ -1717,10 +1744,7 @@ async def _compile_concepts(
             type(parsed).__name__,
             doc_name,
         )
-        if rewrite_summary:
-            _write_v1_summary_stripped()
-        _update_index(wiki_dir, doc_name, [], doc_brief=doc_brief, doc_type=doc_type)
-        return
+        return finish(apply_summary_only)
 
     if isinstance(parsed, list):
         plan = {"create": _filter_concept_items(parsed, "list"), "update": [], "related": []}
@@ -1799,10 +1823,7 @@ async def _compile_concepts(
         and not entity_update
         and not entity_related
     ):
-        if rewrite_summary:
-            _write_v1_summary_stripped()
-        _update_index(wiki_dir, doc_name, [], doc_brief=doc_brief, doc_type=doc_type)
-        return
+        return finish(apply_summary_only)
 
     # Build the whitelist of valid wikilink targets the LLM may emit. It
     # combines what already exists on disk with what *this* round will
@@ -1843,9 +1864,21 @@ async def _compile_concepts(
     # --- Step 3: Generate/update concept pages concurrently (A cached) ---
     semaphore = asyncio.Semaphore(max_concurrency)
 
+    def read_base(section: str, name: str) -> str | None:
+        path = wiki_dir / section / f"{_sanitize_concept_name(name)}.md"
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            text = None
+        if page_bases is not None:
+            page_bases.setdefault(path, text)
+        return text
+
     async def _gen_create(concept: dict) -> tuple[str, str, bool, str]:
         name = concept["name"]
         title = concept.get("title", name)
+        if page_bases is not None:
+            read_base("concepts", name)
         async with semaphore:
             raw = await _llm_call_page_async(
                 model,
@@ -1874,9 +1907,8 @@ async def _compile_concepts(
     async def _gen_update(concept: dict) -> tuple[str, str, bool, str]:
         name = concept["name"]
         title = concept.get("title", name)
-        concept_path = wiki_dir / "concepts" / f"{_sanitize_concept_name(name)}.md"
-        if concept_path.exists():
-            raw_text = concept_path.read_text(encoding="utf-8")
+        raw_text = read_base("concepts", name)
+        if raw_text is not None:
             ex_parts = frontmatter.split(raw_text)
             existing_content = ex_parts[1].strip() if ex_parts is not None else raw_text
         else:
@@ -1910,6 +1942,8 @@ async def _compile_concepts(
         name = ent["name"]
         title = ent.get("title", name)
         etype = ent.get("type", "other")
+        if page_bases is not None:
+            read_base("entities", name)
         async with semaphore:
             raw = await _llm_call_page_async(
                 model,
@@ -1940,9 +1974,8 @@ async def _compile_concepts(
         name = ent["name"]
         title = ent.get("title", name)
         etype = ent.get("type", "other")
-        epath = wiki_dir / "entities" / f"{_sanitize_concept_name(name)}.md"
-        if epath.exists():
-            raw_text = epath.read_text(encoding="utf-8")
+        raw_text = read_base("entities", name)
+        if raw_text is not None:
             ex_parts = frontmatter.split(raw_text)
             existing_content = ex_parts[1].strip() if ex_parts is not None else raw_text
         else:
@@ -2062,22 +2095,6 @@ async def _compile_concepts(
             )
             sys.stdout.flush()
 
-    # Strip ghost wikilinks from entity bodies and write each page.
-    for name, page_content, brief, etype in entity_pending:
-        cleaned, ghosts = strip_ghost_wikilinks(page_content, known_targets)
-        if ghosts:
-            logger.info(
-                "stripped %d ghost wikilink(s) from entity %s: %s",
-                len(ghosts),
-                name,
-                ghosts[:5],
-            )
-        safe = _sanitize_concept_name(name)
-        is_update = (wiki_dir / "entities" / f"{safe}.md").exists()
-        _write_entity(wiki_dir, name, cleaned, source_file, is_update, brief=brief, type_=etype)
-        entity_names.append(safe)
-        entity_meta[safe] = (etype, brief)
-
     # Strip unresolved wikilinks from concept bodies before writing. The
     # whitelist includes existing files + this round's planned slugs +
     # the summary for this document.
@@ -2099,6 +2116,7 @@ async def _compile_concepts(
     # The rewrite call is best-effort: on any failure (API error, empty
     # response, exception) we fall back to the v1 summary stripped against
     # the full whitelist, so the summary is always written and never wiped.
+    final_summary = None
     if rewrite_summary:
         candidate: str | None = None
         try:
@@ -2161,56 +2179,83 @@ async def _compile_concepts(
                     doc_name,
                     fallback_ghosts[:5],
                 )
-        _write_summary(wiki_dir, doc_name, final_summary, description=doc_brief)
 
-    # --- Write concept pages to disk ---
-    for name, page_content, is_update, brief in pending_writes:
-        _write_concept(
+    def apply() -> None:
+        # Apply to the live pages/index, never publish a stale staged copy of
+        # shared metadata. A concurrent create becomes an update at commit.
+        # Strip ghost wikilinks from entity bodies and write each page.
+        for name, page_content, brief, etype in entity_pending:
+            cleaned, ghosts = strip_ghost_wikilinks(page_content, known_targets)
+            if ghosts:
+                logger.info(
+                    "stripped %d ghost wikilink(s) from entity %s: %s",
+                    len(ghosts),
+                    name,
+                    ghosts[:5],
+                )
+            safe = _sanitize_concept_name(name)
+            is_update = (wiki_dir / "entities" / f"{safe}.md").exists()
+            _write_entity(wiki_dir, name, cleaned, source_file, is_update, brief=brief, type_=etype)
+            entity_names.append(safe)
+            entity_meta[safe] = (etype, brief)
+
+        if final_summary is not None:
+            _write_summary(wiki_dir, doc_name, final_summary, description=doc_brief)
+
+        # --- Write concept pages to disk ---
+        for name, page_content, is_update, brief in pending_writes:
+            _write_concept(
+                wiki_dir,
+                name,
+                page_content,
+                source_file,
+                is_update
+                or (
+                    defer_writes
+                    and (wiki_dir / "concepts" / f"{_sanitize_concept_name(name)}.md").exists()
+                ),
+                brief=brief,
+            )
+
+        # --- Step 3b: Process related items (code only, no LLM) ---
+        sanitized_related = [_sanitize_concept_name(s) for s in related_items]
+        for slug in sanitized_related:
+            _add_related_link(wiki_dir, slug, doc_name, source_file)
+
+        # --- Step 3c: Backlink — summary ↔ concepts (code only) ---
+        all_concept_slugs = concept_names + sanitized_related
+        if all_concept_slugs:
+            _backlink_summary(wiki_dir, doc_name, all_concept_slugs)
+            _backlink_concepts(wiki_dir, doc_name, all_concept_slugs)
+
+        # --- Step 3d: Process entity related items + backlinks (code only) ---
+        # Reuse _add_related_link (page_dir="entities") so related-entity
+        # cross-refs are written in the same "See also:" form the concept path
+        # uses — and torn down symmetrically by _remove_doc_from_pages.
+        entity_related_slugs = [
+            slug
+            for slug in (_sanitize_concept_name(s) for s in entity_related)
+            if _add_related_link(wiki_dir, slug, doc_name, source_file, page_dir="entities")
+        ]
+
+        entity_backlink_slugs = entity_names + entity_related_slugs
+        if entity_backlink_slugs:
+            _backlink_summary_entities(wiki_dir, doc_name, entity_backlink_slugs)
+            _backlink_entities(wiki_dir, doc_name, entity_backlink_slugs)
+
+        # --- Step 4: Update index (code only) ---
+        _update_index(
             wiki_dir,
-            name,
-            page_content,
-            source_file,
-            is_update,
-            brief=brief,
+            doc_name,
+            concept_names,
+            doc_brief=doc_brief,
+            concept_briefs=concept_briefs_map,
+            doc_type=doc_type,
+            entity_names=entity_names,
+            entity_meta=entity_meta,
         )
 
-    # --- Step 3b: Process related items (code only, no LLM) ---
-    sanitized_related = [_sanitize_concept_name(s) for s in related_items]
-    for slug in sanitized_related:
-        _add_related_link(wiki_dir, slug, doc_name, source_file)
-
-    # --- Step 3c: Backlink — summary ↔ concepts (code only) ---
-    all_concept_slugs = concept_names + sanitized_related
-    if all_concept_slugs:
-        _backlink_summary(wiki_dir, doc_name, all_concept_slugs)
-        _backlink_concepts(wiki_dir, doc_name, all_concept_slugs)
-
-    # --- Step 3d: Process entity related items + backlinks (code only) ---
-    # Reuse _add_related_link (page_dir="entities") so related-entity
-    # cross-refs are written in the same "See also:" form the concept path
-    # uses — and torn down symmetrically by _remove_doc_from_pages.
-    entity_related_slugs = [
-        slug
-        for slug in (_sanitize_concept_name(s) for s in entity_related)
-        if _add_related_link(wiki_dir, slug, doc_name, source_file, page_dir="entities")
-    ]
-
-    entity_backlink_slugs = entity_names + entity_related_slugs
-    if entity_backlink_slugs:
-        _backlink_summary_entities(wiki_dir, doc_name, entity_backlink_slugs)
-        _backlink_entities(wiki_dir, doc_name, entity_backlink_slugs)
-
-    # --- Step 4: Update index (code only) ---
-    _update_index(
-        wiki_dir,
-        doc_name,
-        concept_names,
-        doc_brief=doc_brief,
-        concept_briefs=concept_briefs_map,
-        doc_type=doc_type,
-        entity_names=entity_names,
-        entity_meta=entity_meta,
-    )
+    return finish(apply)
 
 
 async def compile_short_doc(
@@ -2220,7 +2265,10 @@ async def compile_short_doc(
     model: str,
     max_concurrency: int = DEFAULT_COMPILE_CONCURRENCY,
     bundle=None,
-) -> None:
+    *,
+    defer_writes: bool = False,
+    page_bases: dict[Path, str | None] | None = None,
+) -> Callable[[], None] | None:
     """Compile a short document using a multi-step LLM pipeline with caching.
 
     Step 1: Build base context A (schema + doc content), generate summary.
@@ -2278,7 +2326,7 @@ async def compile_short_doc(
 
     # --- Steps 2-4: Concept plan → generate/update → summary rewrite → index ---
     try:
-        await _compile_concepts(
+        return await _compile_concepts(
             wiki_dir,
             kb_dir,
             model,
@@ -2292,6 +2340,8 @@ async def compile_short_doc(
             rewrite_summary=True,
             entity_types=entity_types,
             bundle=bundle,
+            defer_writes=defer_writes,
+            page_bases=page_bases,
         )
     finally:
         # Close per-loop litellm async clients before asyncio.run tears this
@@ -2308,7 +2358,10 @@ async def compile_long_doc(
     doc_description: str = "",
     max_concurrency: int = DEFAULT_COMPILE_CONCURRENCY,
     bundle=None,
-) -> None:
+    *,
+    defer_writes: bool = False,
+    page_bases: dict[Path, str | None] | None = None,
+) -> Callable[[], None] | None:
     """Compile a long (PageIndex) document's concepts and index.
 
     The summary page is already written by the indexer. This function
@@ -2363,7 +2416,7 @@ async def compile_long_doc(
 
     # --- Steps 2-4: Concept plan → generate/update → index ---
     try:
-        await _compile_concepts(
+        return await _compile_concepts(
             wiki_dir,
             kb_dir,
             model,
@@ -2376,6 +2429,8 @@ async def compile_long_doc(
             doc_type="pageindex",
             entity_types=entity_types,
             bundle=bundle,
+            defer_writes=defer_writes,
+            page_bases=page_bases,
         )
     finally:
         # Close per-loop litellm async clients before asyncio.run tears this

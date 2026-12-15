@@ -7,13 +7,19 @@ import logging
 import re
 import shutil
 import unicodedata
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
 import pymupdf
 
 from openkb.config import resolve_effective_config
-from openkb.images import convert_pdf_with_images, copy_relative_images, extract_base64_images
+from openkb.images import (
+    PDF_LOCK,
+    convert_pdf_with_images,
+    copy_relative_images,
+    extract_base64_images,
+)
 from openkb.locks import atomic_write_text, kb_ingest_lock
 from openkb.state import HashRegistry
 
@@ -134,7 +140,7 @@ def resolve_doc_name_from_key(stem: str, path_key: str, registry: HashRegistry) 
 
 def get_pdf_page_count(path: Path) -> int:
     """Return the number of pages in the PDF at *path* using pymupdf."""
-    with pymupdf.open(str(path)) as doc:
+    with PDF_LOCK, pymupdf.open(str(path)) as doc:
         return doc.page_count
 
 
@@ -152,9 +158,10 @@ def convert_document(
     3. If PDF and page count >= threshold → return :attr:`ConvertResult.is_long_doc`.
     4. If ``.md`` — read, process relative images, save to ``wiki/sources/``.
     5. Otherwise — run MarkItDown, extract base64 images, save to ``wiki/sources/``.
-    6. Register hash in the registry.
+    The caller registers the hash after successfully compiling and publishing.
     """
-    with kb_ingest_lock(kb_dir / ".openkb"):
+    # Staged conversion never mutates live files or backfills registry entries.
+    with kb_ingest_lock(kb_dir / ".openkb") if staging_dir is None else nullcontext():
         # ------------------------------------------------------------------
         # Load config & state
         # ------------------------------------------------------------------

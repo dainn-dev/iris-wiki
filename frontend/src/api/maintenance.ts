@@ -9,7 +9,10 @@ const counts = z.object({
   failed_count: z.int().nonnegative(),
 })
 const message = z.string().nullish()
+const fileIndex = z.int().nonnegative()
+const indexedFileStart = z.object({ index: fileIndex.optional() })
 const addFile = z.object({ original_name: z.string(), status: outcome, message })
+const indexedFileDone = addFile.extend({ index: fileIndex.optional() })
 const addResult = counts.extend({ files: z.array(addFile) })
 const start = z.object({ job_id: z.string().min(1).optional() })
 const streamError = z.object({ message: z.string() })
@@ -83,11 +86,8 @@ export type UploadEvent =
  *   `final`      → the summary `AddResponse`,
  *   `error`      → a stream-level failure message.
  *
- * The backend emits per-file events strictly in upload order (one `file_start`
- * then one `file_done` per file, `saved_uploads` order == `files` order), so
- * `file_start`/`file_done` carry a running `index` the caller uses to correlate
- * an event to its seeded row by position — robust to duplicate basenames, which
- * name-matching would collide.
+ * Per-file events can interleave; index identifies the upload-order row,
+ * including when multiple files share the same original name.
  *
  * Aborting stops the transfer/stream, not a batch the server has accepted.
  */
@@ -129,9 +129,8 @@ export async function streamUpload(
   const reader = res.body.getReader()
   const decoder = new TextDecoder()
   let buf = ""
-  // Running cursor over the seeded rows: `file_start` advances it, the matching
-  // `file_done` reuses it. See the ordering note above.
-  let fileCursor = -1
+  // Only older servers omit the index and emit strictly sequential events.
+  let legacyIndex = -1
   while (true) {
     const { done, value } = await reader.read()
     if (done) break
@@ -161,12 +160,13 @@ export async function streamUpload(
           onEvent({ type: "start", jobId: start.parse(data).job_id })
           break
         case "file_start":
-          fileCursor += 1
-          onEvent({ type: "file_start", index: fileCursor })
+          onEvent({ type: "file_start", index: indexedFileStart.parse(data).index ?? ++legacyIndex })
           break
-        case "file_done":
-          onEvent({ type: "file_done", index: fileCursor, file: addFile.parse(data) })
+        case "file_done": {
+          const { index, ...file } = indexedFileDone.parse(data)
+          onEvent({ type: "file_done", index: index ?? legacyIndex, file })
           break
+        }
         case "final":
           onEvent({ type: "final", result: addResult.parse(data) })
           break

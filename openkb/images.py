@@ -7,10 +7,14 @@ import logging
 import re
 import shutil
 from pathlib import Path
+from threading import Lock
 
 import pymupdf
 
 logger = logging.getLogger(__name__)
+
+# PyMuPDF cannot safely be called from multiple threads at once.
+PDF_LOCK = Lock()
 
 # Matches: ![alt](data:image/ext;base64,DATA)
 _BASE64_RE = re.compile(r"!\[([^\]]*)\]\(data:image/([^;]+);base64,([^)]+)\)")
@@ -52,7 +56,7 @@ def extract_pdf_images(pdf_path: Path, doc_name: str, images_dir: Path) -> dict[
     page_images: dict[int, list[str]] = {}
     img_counter = 0
 
-    with pymupdf.open(str(pdf_path)) as doc:
+    with PDF_LOCK, pymupdf.open(str(pdf_path)) as doc:
         for page_idx in range(len(doc)):
             page = doc[page_idx]
             page_num = page_idx + 1
@@ -101,7 +105,7 @@ def convert_pdf_to_pages(pdf_path: Path, doc_name: str, images_dir: Path) -> lis
     pages: list[dict] = []
     img_counter = 0
 
-    with pymupdf.open(str(pdf_path)) as doc:
+    with PDF_LOCK, pymupdf.open(str(pdf_path)) as doc:
         for page_idx in range(len(doc)):
             page = doc[page_idx]
             page_num = page_idx + 1
@@ -162,7 +166,7 @@ def convert_pdf_with_images(pdf_path: Path, doc_name: str, images_dir: Path) -> 
     parts: list[str] = []
     img_counter = 0
 
-    with pymupdf.open(str(pdf_path)) as doc:
+    with PDF_LOCK, pymupdf.open(str(pdf_path)) as doc:
         for page_idx in range(len(doc)):
             page = doc[page_idx]
             page_num = page_idx + 1

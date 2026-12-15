@@ -12,7 +12,9 @@ warnings.filterwarnings("ignore")
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
+from threading import Event
 import shutil
 import sys
 import time
@@ -67,19 +69,22 @@ from openkb.config import (
 )
 from openkb.add_coordinator import _cleanup_staging_dirs
 from openkb.converter import (
+    ConvertResult,
     _registry_path,
     _sanitize_stem,
     convert_document,
+    resolve_doc_name,
     resolve_doc_name_from_key,
 )
 from openkb.indexer import (
+    IndexResult,
     _cloud_display_stem,
     _write_long_doc_artifacts,
     prepare_cloud_import,
 )
 from openkb.locks import atomic_write_json, atomic_write_text, kb_ingest_lock, kb_read_lock
 from openkb.log import append_log
-from openkb.mutation import publish_staged_tree
+from openkb.mutation import MutationSnapshot, publish_staged_tree
 from openkb.schema import AGENTS_MD, INDEX_SEED, PAGE_CONTENT_DIRS
 
 # Suppress warnings after all imports — markitdown overrides filters at import time
@@ -435,12 +440,11 @@ def _snapshot_add_paths(
     return paths
 
 
-def _run_compile_with_retry(coro_factory, label: str) -> None:
+def _run_compile_with_retry(coro_factory, label: str) -> Callable[[], None] | None:
     click.echo(f"  {label}...")
     for attempt in range(2):
         try:
-            asyncio.run(coro_factory())
-            return
+            return asyncio.run(coro_factory())
         except Exception as exc:
             if attempt == 0:
                 click.echo("  Retrying compilation in 2s...")
@@ -449,18 +453,210 @@ def _run_compile_with_retry(coro_factory, label: str) -> None:
                 click.echo(f"  [ERROR] Compilation failed: {exc}")
                 logger.debug("Compilation traceback:", exc_info=True)
                 raise
+    raise AssertionError("unreachable")
+
+
+AddOutcome = Literal["added", "skipped", "failed"]
+
+
+@dataclass
+class _PreparedAdd:
+    conversion: ConvertResult
+    apply_compile: Callable[[], None] | None
+    index_result: IndexResult | None
+    page_bases: dict[Path, str | None]
+
+
+@dataclass(frozen=True)
+class _AddFailure:
+    """Fixed user-facing diagnostic, never raw exception text."""
+
+    message: str
+
+
+def _prepare_single_file(
+    file_path: Path, kb_dir: Path, staging_dir: Path, *, bundle=None
+) -> _PreparedAdd | _AddFailure:
+    """Convert, index and generate into private staging or memory."""
+    from openkb.agent.compiler import compile_long_doc, compile_short_doc
+    from openkb.indexer import index_long_document
+
+    config = resolve_effective_config(kb_dir)[0]
+    model: str = config.get("model", DEFAULT_CONFIG["model"])
+    concurrency = resolve_concurrency(config) or DEFAULT_COMPILE_CONCURRENCY
+    click.echo(f"Adding: {file_path.name}")
+    try:
+        result = convert_document(file_path, kb_dir, staging_dir=staging_dir)
+    except Exception as exc:
+        click.echo(f"  [ERROR] Conversion failed: {exc}")
+        logger.debug("Conversion traceback:", exc_info=True)
+        return _AddFailure("Document conversion failed. Check that the file can be opened.")
+    if result.skipped:
+        return _PreparedAdd(result, None, None, {})
+
+    doc_name = result.doc_name or file_path.stem
+    index_result = None
+    page_bases: dict[Path, str | None] = {}
+    try:
+        if result.is_long_doc:
+            if result.raw_path is None:
+                raise RuntimeError(f"Converted long document has no raw artifact: {file_path.name}")
+            click.echo("  Long document detected — indexing with PageIndex...")
+            indexed = index_result = index_long_document(
+                result.raw_path, kb_dir, doc_name=doc_name, staging_dir=staging_dir
+            )
+            summary_path = staging_dir / "wiki" / "summaries" / f"{doc_name}.md"
+            apply_compile = _run_compile_with_retry(
+                lambda: compile_long_doc(
+                    doc_name,
+                    summary_path,
+                    indexed.doc_id,
+                    kb_dir,
+                    model,
+                    doc_description=indexed.description,
+                    max_concurrency=concurrency,
+                    bundle=bundle,
+                    defer_writes=True,
+                    page_bases=page_bases,
+                ),
+                label=f"Compiling long doc (doc_id={indexed.doc_id})",
+            )
+        else:
+            if result.source_path is None:
+                raise RuntimeError(f"Converted document has no source artifact: {file_path.name}")
+            source_path = result.source_path
+            apply_compile = _run_compile_with_retry(
+                lambda: compile_short_doc(
+                    doc_name,
+                    source_path,
+                    kb_dir,
+                    model,
+                    max_concurrency=concurrency,
+                    bundle=bundle,
+                    defer_writes=True,
+                    page_bases=page_bases,
+                ),
+                label="Compiling short doc",
+            )
+    except Exception as exc:
+        click.echo(f"  [ERROR] add failed for {file_path.name}: {exc}")
+        logger.debug("Preparation traceback:", exc_info=True)
+        if isinstance(exc, litellm.RateLimitError) or getattr(exc, "status_code", None) == 429:
+            return _AddFailure("Model provider rate limit (HTTP 429). Wait a moment and retry.")
+        return _AddFailure("Document indexing or compilation failed.")
+    return _PreparedAdd(result, apply_compile, index_result, page_bases)
 
 
 def add_single_file(
-    file_path: Path, kb_dir: Path, *, stage: bool = True, bundle=None
-) -> Literal["added", "skipped", "failed"]:
-    """Convert, index, and compile a single document under the KB mutation lock."""
+    file_path: Path,
+    kb_dir: Path,
+    *,
+    stage: bool = True,
+    bundle=None,
+) -> AddOutcome:
+    """Prepare a document, then publish it in a single serialized mutation."""
+    if not stage:
+        # Legacy non-staged mode writes live during conversion.
+        with kb_ingest_lock(kb_dir / ".openkb"):
+            return _add_single_file_unstaged(file_path, kb_dir, bundle=bundle)
+    outcome = _add_staged_file(file_path, kb_dir, bundle=bundle)
+    return "failed" if isinstance(outcome, _AddFailure) else outcome
+
+
+def _add_staged_file(
+    file_path: Path, kb_dir: Path, *, bundle=None, stop: Event | None = None
+) -> AddOutcome | _AddFailure:
+    if bundle is None:
+        _setup_llm_key(kb_dir)
+    while stop is None or not stop.is_set():
+        staging_dir = _staging_dir_for(kb_dir, file_path)
+        try:
+            prepared = _prepare_single_file(file_path, kb_dir, staging_dir, bundle=bundle)
+            if isinstance(prepared, _AddFailure):
+                return prepared
+            outcome = _commit_prepared_file(file_path, kb_dir, staging_dir, prepared, stop)
+            if outcome is not None:
+                return outcome
+            # Reprepare if the slug or a generated page changed under us.
+        finally:
+            _cleanup_staging_dirs([staging_dir])
+    return "failed"
+
+
+def _commit_prepared_file(
+    file_path: Path,
+    kb_dir: Path,
+    staging_dir: Path,
+    prepared: _PreparedAdd,
+    stop: Event | None,
+) -> AddOutcome | None:
+    from openkb.add_coordinator import DirtyRollbackError
+    from openkb.indexer import publish_staged_index
+    from openkb.state import HashRegistry
+
     with kb_ingest_lock(kb_dir / ".openkb"):
-        return _add_single_file_locked(file_path, kb_dir, stage=stage, bundle=bundle)
+        if stop is not None and stop.is_set():
+            return "failed"
+        registry = HashRegistry(kb_dir / ".openkb" / "hashes.json")
+        result = prepared.conversion
+        if result.skipped and result.file_hash and not registry.is_known(result.file_hash):
+            return None  # The early read overlapped a removal or journal recovery.
+        if result.skipped or (result.file_hash and registry.is_known(result.file_hash)):
+            click.echo(f"  [SKIP] Already in knowledge base: {file_path.name}")
+            return "skipped"
+        if (
+            result.doc_name
+            and resolve_doc_name(file_path, kb_dir, registry, persist_legacy=False)
+            != result.doc_name
+        ):
+            return None
+
+        # An LLM rewrite is based on a particular page body. Reprepare if
+        # another commit touched that page, rather than losing its changes.
+        for path, base in prepared.page_bases.items():
+            try:
+                current = path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                current = None
+            if current != base:
+                return None
+
+        raw_path = result.raw_path
+        final_raw, _ = _final_artifact_paths(result, kb_dir)
+        if (
+            stop is not None
+            and raw_path is not None
+            and final_raw is not None
+            and final_raw != file_path
+            and final_raw.exists()
+            and raw_path.is_relative_to(staging_dir)
+        ):
+            # A reserved upload may own this unsuffixed raw filename even
+            # though it has not yet registered a hash. Keep our original copy.
+            raw_path.unlink()
+            result.raw_path = file_path
+
+        def apply(snapshot: MutationSnapshot) -> str | None:
+            doc_id = None
+            if prepared.index_result is not None:
+                doc_id = publish_staged_index(
+                    staging_dir, kb_dir, prepared.index_result.doc_id, snapshot
+                )
+            if prepared.apply_compile is not None:
+                prepared.apply_compile()
+            return doc_id
+
+        try:
+            return _publish_add(file_path, kb_dir, staging_dir, result, apply)
+        except DirtyRollbackError:
+            # Stop before releasing the lock, including workers queued at commit.
+            if stop is not None:
+                stop.set()
+            raise
 
 
-def _add_single_file_locked(
-    file_path: Path, kb_dir: Path, *, stage: bool = True, bundle=None
+def _add_single_file_unstaged(
+    file_path: Path, kb_dir: Path, *, bundle=None
 ) -> Literal["added", "skipped", "failed"]:
     """Convert, index, and compile a single document into the knowledge base.
 
@@ -479,9 +675,7 @@ def _add_single_file_locked(
         retry without re-downloading.
     """
     from openkb.agent.compiler import compile_long_doc, compile_short_doc
-    from openkb.state import HashRegistry
 
-    openkb_dir = kb_dir / ".openkb"
     config = resolve_effective_config(kb_dir)[0]
     # The REST API passes a per-KB credential bundle so it never pollutes
     # process-wide state; only the CLI path needs the legacy global setup.
@@ -489,7 +683,7 @@ def _add_single_file_locked(
         _setup_llm_key(kb_dir)
     model: str = config.get("model", DEFAULT_CONFIG["model"])
 
-    staging_dir = _staging_dir_for(kb_dir, file_path) if stage else None
+    staging_dir = None
 
     # 2. Convert document into staging when possible.
     click.echo(f"Adding: {file_path.name}")
@@ -507,18 +701,9 @@ def _add_single_file_locked(
         return "skipped"
 
     doc_name = result.doc_name or file_path.stem
-    index_result = None  # populated only on the long-doc branch
 
-    final_raw, final_source = _final_artifact_paths(result, kb_dir)
-
-    def commit_body(snapshot) -> None:
-        nonlocal index_result
-        publish_staged_tree(staging_dir, kb_dir)
-        if final_raw is not None:
-            result.raw_path = final_raw
-        if final_source is not None:
-            result.source_path = final_source
-
+    def apply(snapshot: MutationSnapshot) -> str | None:
+        index_result = None
         if result.is_long_doc:
             if result.raw_path is None:
                 raise RuntimeError(f"Converted long document has no raw artifact: {file_path.name}")
@@ -586,6 +771,32 @@ def _add_single_file_locked(
                 label="Compiling short doc",
             )
 
+        return index_result.doc_id if index_result is not None else None
+
+    return _publish_add(file_path, kb_dir, staging_dir, result, apply)
+
+
+def _publish_add(
+    file_path: Path,
+    kb_dir: Path,
+    staging_dir: Path | None,
+    result: ConvertResult,
+    apply: Callable[[MutationSnapshot], str | None],
+) -> AddOutcome:
+    from openkb.state import HashRegistry
+
+    openkb_dir = kb_dir / ".openkb"
+    doc_name = result.doc_name or file_path.stem
+    final_raw, final_source = _final_artifact_paths(result, kb_dir)
+
+    def commit_body(snapshot: MutationSnapshot) -> None:
+        publish_staged_tree(staging_dir, kb_dir, roots=("raw", "wiki/sources", "wiki/summaries"))
+        if final_raw is not None:
+            result.raw_path = final_raw
+        if final_source is not None:
+            result.source_path = final_source
+        doc_id = apply(snapshot)
+
         # Register hash only after successful compilation.
         if result.file_hash:
             registry = HashRegistry(openkb_dir / "hashes.json")
@@ -600,8 +811,8 @@ def _add_single_file_locked(
                 meta["raw_path"] = _registry_path(result.raw_path, kb_dir)
             if result.source_path is not None:
                 meta["source_path"] = _registry_path(result.source_path, kb_dir)
-            if index_result is not None:
-                meta["doc_id"] = index_result.doc_id
+            if doc_id is not None:
+                meta["doc_id"] = doc_id
             registry.remove_by_doc_name(doc_name)
             for existing_hash, existing_meta in list(registry.all_entries().items()):
                 if (
@@ -643,7 +854,7 @@ def _add_single_file_locked(
 class AddFileResult:
     """Structured add outcome for the REST API.
 
-    Wraps the plain ``Literal`` returned by the locked ``add_single_file`` with
+    Wraps the plain ``Literal`` returned by ``add_single_file`` with
     the original filename and a human-readable message, which the API's
     ``/add`` endpoint surfaces per file in its JSON/SSE response.
     """
@@ -654,17 +865,20 @@ class AddFileResult:
     message: str
 
 
-def _add_for_api(file_path: Path, kb_dir: Path, *, bundle=None) -> AddFileResult:
-    """Run the locked add pipeline and return a structured result for the API.
+def _add_for_api(
+    file_path: Path, kb_dir: Path, *, bundle=None, _batch_stop: Event | None = None
+) -> AddFileResult:
+    """Run the add pipeline and return a structured result for the API.
 
-    Reuses the upstream ``add_single_file`` (which already holds the ingest
-    lock and handles cloud import / registry dedup) so the API and CLI share a
-    single ingest code path. Maps the ``Literal`` status to a message-bearing
-    ``AddFileResult``; on ``skipped`` the caller (api._add_saved_file) deletes
-    the freshly uploaded raw copy to avoid orphaning it.
+    Shares the staged ingest pipeline with ``add_single_file``. Unlike the
+    CLI's plain status, the API keeps safe preparation diagnostics. On
+    ``skipped``, the upload service removes the redundant raw copy.
     """
-    status_str = add_single_file(file_path, kb_dir, bundle=bundle)
-    if status_str == "skipped":
+    outcome = _add_staged_file(file_path, kb_dir, bundle=bundle, stop=_batch_stop)
+    status_str = "failed" if isinstance(outcome, _AddFailure) else outcome
+    if isinstance(outcome, _AddFailure):
+        message = outcome.message
+    elif status_str == "skipped":
         message = f"Already in knowledge base: {file_path.name}"
     elif status_str == "failed":
         message = f"Failed to add: {file_path.name} (see server logs)"

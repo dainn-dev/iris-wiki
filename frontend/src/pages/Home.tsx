@@ -5,6 +5,7 @@ import { ArrowRight, Clock, Trash2 } from "lucide-react"
 import ChatInput, { type SlashCommand } from "@/components/ChatInput"
 import { getKbConfig, listKbs, type KbSummary } from "@/api/kb"
 import { deleteSession, listSessions, type ChatSessionItem } from "@/api/chat"
+import { useCustomModels } from "@/lib/model-catalog"
 import { cn } from "@/lib/utils"
 
 /** Decorative accent colors, cycled by KB position — the API carries no color. */
@@ -22,6 +23,22 @@ function formatWhen(iso: string): string {
   return iso.replace("T", " ").replace("Z", "").slice(0, 16)
 }
 
+const HOME_MODELS_KEY = "openkb:home-models"
+
+function loadHomeModels(): Map<string, string> {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(HOME_MODELS_KEY) ?? "[]")
+    if (Array.isArray(saved)) {
+      return new Map(saved.filter((row): row is [string, string] =>
+        Array.isArray(row) && row.length === 2 && row.every((value) => typeof value === "string"),
+      ))
+    }
+  } catch {
+    // The picker also works when browser storage is unavailable.
+  }
+  return new Map()
+}
+
 export default function Home() {
   const { t } = useTranslation("home")
   const navigate = useNavigate()
@@ -29,8 +46,27 @@ export default function Home() {
   const [kbs, setKbs] = useState<KbSummary[]>([])
   const [kbId, setKbId] = useState<string>(location.state?.kbId ?? "")
   const [recent, setRecent] = useState<RecentSession[]>([])
-  const [modelOverride, setModelOverride] = useState("")
+  const customModels = useCustomModels()
+  const [homeModels, setHomeModels] = useState(loadHomeModels)
+  const preferredModel = homeModels.get(kbId)
+  // Keep a saved choice only while it remains in the catalog. On first use,
+  // select the first custom model, not the KB's ingestion configuration.
+  const modelOverride = (customModels.find(({ requested_model }) => requested_model === preferredModel)
+    ?? customModels[0])?.requested_model ?? ""
   const [defaultModel, setDefaultModel] = useState<{ kb: string; model: string } | null>(null)
+
+  const setModelOverride = (next: string) => {
+    if (!kbId) return
+    const updated = new Map(homeModels)
+    if (next) updated.set(kbId, next)
+    else updated.delete(kbId)
+    setHomeModels(updated)
+    try {
+      localStorage.setItem(HOME_MODELS_KEY, JSON.stringify([...updated]))
+    } catch {
+      // Best-effort; the picker still works for this tab without persistence.
+    }
+  }
 
   useEffect(() => {
     if (!kbId) return
@@ -45,7 +81,6 @@ export default function Home() {
 
   const changeKb = (nextKb: string) => {
     if (nextKb === kbId) return
-    setModelOverride("")
     setDefaultModel(null)
     setKbId(nextKb)
   }

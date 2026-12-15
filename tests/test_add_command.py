@@ -111,7 +111,7 @@ class TestAddCommand:
 
         with (
             patch(
-                "openkb.agent.compiler.compile_short_doc", new_callable=AsyncMock
+                "openkb.agent.compiler.compile_short_doc", new_callable=AsyncMock, return_value=None
             ) as mock_compile,
             patch("openkb.cli._setup_llm_key"),
         ):
@@ -162,79 +162,117 @@ class TestAddCommand:
             doc_name=name,
         )
 
-    def test_long_doc_rollback_removes_only_the_new_blob(self, tmp_path):
-        """A failed long-doc add must roll back the blob IT created under
-        .openkb/files, while a pre-existing blob (another document) survives —
-        the targeted track_new must not touch blobs this add didn't create."""
-        from openkb.cli import add_single_file
+    def _staged_pdf_index(self, raw_path, kb_dir, doc_name, *, staging_dir):
+        from pageindex.storage.sqlite import SQLiteStorage
+
         from openkb.indexer import IndexResult
+        from openkb.locks import atomic_write_text, kb_ingest_lock_held
+        from openkb.state import HashRegistry
+
+        assert not kb_ingest_lock_held(kb_dir / ".openkb")
+        doc_id = "new-doc-id"
+        root = staging_dir / ".openkb"
+        managed = root / "files" / "default" / f"{doc_id}.pdf"
+        image = managed.with_suffix("") / "images" / "p1.png"
+        atomic_write_text(managed, "managed blob")
+        atomic_write_text(image, "image")
+        with SQLiteStorage(str(root / "pageindex.db")) as storage:
+            storage.get_or_create_collection("default")
+            storage.save_document(
+                "default",
+                doc_id,
+                {
+                    "doc_name": doc_name,
+                    "file_path": str(managed),
+                    "doc_type": "pdf",
+                    "file_hash": HashRegistry.hash_file(raw_path),
+                    "structure": [],
+                    "pages": [{"page": 1, "content": f"![image]({image})"}],
+                },
+            )
+        atomic_write_text(staging_dir / "wiki" / "summaries" / f"{doc_name}.md", "# PDF")
+        return IndexResult(doc_id=doc_id, description="", tree={"structure": []})
+
+    def test_staged_long_doc_commit_rebases_pageindex_paths(self, tmp_path):
+        from pageindex.storage.sqlite import SQLiteStorage
+
+        from openkb.cli import add_single_file
+        from openkb.state import HashRegistry
 
         kb_dir = self._setup_kb(tmp_path)
-        files = kb_dir / ".openkb" / "files" / "default"
-        files.mkdir(parents=True)
-        other = files / "other-doc.pdf"
-        other.write_bytes(b"another-doc-keep-me")
-
-        new_id = "11111111-1111-1111-1111-111111111111"
-
-        def fake_index(raw_path, kb_dir_arg, doc_name=None):
-            (files / f"{new_id}.pdf").write_bytes(b"new-blob")
-            (files / new_id / "images").mkdir(parents=True)
-            (files / new_id / "images" / "p1.png").write_bytes(b"img")
-            return IndexResult(doc_id=new_id, description="", tree={"structure": []})
-
         doc = tmp_path / "paper.pdf"
         doc.write_bytes(b"%PDF-1.4 fake")
-        conv = self._long_doc_conv(kb_dir, "paper", "cafebabe00" * 8)
+
+        async def compile_doc(name, summary, doc_id, kb, model, **kwargs):
+            assert summary.read_text() == "# PDF"
+            assert not (kb / ".openkb" / "pageindex.db").exists()
+            assert not (kb / "wiki" / "summaries" / "paper.md").exists()
 
         with (
-            patch("openkb.cli.convert_document", return_value=conv),
-            patch("openkb.indexer.index_long_document", side_effect=fake_index),
-            patch("openkb.agent.compiler.compile_long_doc", side_effect=RuntimeError("boom")),
-            patch("openkb.cli.time.sleep"),
-            patch("openkb.cli._setup_llm_key"),
+            patch("openkb.converter.get_pdf_page_count", return_value=100),
+            patch("openkb.indexer.index_long_document", side_effect=self._staged_pdf_index),
+            patch("openkb.agent.compiler.compile_long_doc", new=compile_doc),
         ):
-            outcome = add_single_file(doc, kb_dir)
+            assert add_single_file(doc, kb_dir) == "added"
 
-        assert outcome == "failed"
-        assert not (files / f"{new_id}.pdf").exists()  # new blob rolled back
-        assert not (files / new_id).exists()  # new images subtree rolled back
-        assert other.read_bytes() == b"another-doc-keep-me"  # pre-existing survives
+        root = kb_dir / ".openkb"
+        doc_id = HashRegistry(root / "hashes.json").get(HashRegistry.hash_file(doc))["doc_id"]
+        assert doc_id == "new-doc-id"
+        with SQLiteStorage(str(root / "pageindex.db")) as storage:
+            row = storage.get_document("default", doc_id)
+            blob = root / "files" / "default" / f"{doc_id}.pdf"
+            image = blob.with_suffix("") / "images" / "p1.png"
+            assert row["file_path"] == str(blob)
+            assert blob.read_text() == "managed blob"
+            assert image.read_text() == "image"
+            assert storage.get_pages("default", doc_id)[0]["content"] == f"![image]({image})"
+        assert (kb_dir / "wiki" / "summaries" / "paper.md").read_text() == "# PDF"
 
-    def test_long_doc_dedup_hit_does_not_delete_existing_blob(self, tmp_path):
-        """PageIndex content-dedup can return an EXISTING doc_id and write no new
-        blob (diverged hashes.json/pageindex.db). A failed add must NOT delete
-        that pre-existing blob on rollback (regression: track_new globbing the
-        doc_id would otherwise register and delete it)."""
+    def test_staged_long_doc_rollback_preserves_existing_blob(self, tmp_path):
+        from pageindex.storage.sqlite import SQLiteStorage
+
         from openkb.cli import add_single_file
-        from openkb.indexer import IndexResult
+        from openkb.state import HashRegistry
 
         kb_dir = self._setup_kb(tmp_path)
-        files = kb_dir / ".openkb" / "files" / "default"
+        root = kb_dir / ".openkb"
+        files = root / "files" / "default"
         files.mkdir(parents=True)
-        existing_id = "22222222-2222-2222-2222-222222222222"
-        existing_blob = files / f"{existing_id}.pdf"
-        existing_blob.write_bytes(b"pre-existing-do-not-delete")
+        other = files / "existing.pdf"
+        other.write_bytes(b"other-blob")
+        doc = tmp_path / "paper.pdf"
+        doc.write_bytes(b"%PDF-1.4 fake")
+        with SQLiteStorage(str(root / "pageindex.db")) as storage:
+            storage.get_or_create_collection("default")
+            storage.save_document(
+                "default",
+                "existing",
+                {
+                    "doc_type": "pdf",
+                    "file_hash": "other-hash",
+                    "file_path": str(other),
+                },
+            )
 
-        def fake_index_dedup(raw_path, kb_dir_arg, doc_name=None):
-            # Dedup hit: return the existing doc_id, create NO new blob.
-            return IndexResult(doc_id=existing_id, description="", tree={"structure": []})
+        async def compile_doc(*args, **kwargs):
+            def apply():
+                assert (files / "new-doc-id.pdf").exists()
+                raise RuntimeError("commit failed")
 
-        doc = tmp_path / "dup.pdf"
-        doc.write_bytes(b"%PDF-1.4 dup")
-        conv = self._long_doc_conv(kb_dir, "dup", "feedface00" * 8)
+            return apply
 
         with (
-            patch("openkb.cli.convert_document", return_value=conv),
-            patch("openkb.indexer.index_long_document", side_effect=fake_index_dedup),
-            patch("openkb.agent.compiler.compile_long_doc", side_effect=RuntimeError("boom")),
-            patch("openkb.cli.time.sleep"),
-            patch("openkb.cli._setup_llm_key"),
+            patch("openkb.converter.get_pdf_page_count", return_value=100),
+            patch("openkb.indexer.index_long_document", side_effect=self._staged_pdf_index),
+            patch("openkb.agent.compiler.compile_long_doc", new=compile_doc),
         ):
-            outcome = add_single_file(doc, kb_dir)
-
-        assert outcome == "failed"
-        assert existing_blob.read_bytes() == b"pre-existing-do-not-delete"
+            assert add_single_file(doc, kb_dir) == "failed"
+        assert list(files.iterdir()) == [other]
+        assert other.read_bytes() == b"other-blob"
+        with SQLiteStorage(str(root / "pageindex.db")) as storage:
+            assert [d["doc_id"] for d in storage.list_documents("default")] == ["existing"]
+        assert HashRegistry(root / "hashes.json").all_entries() == {}
+        assert not (kb_dir / "wiki" / "summaries" / "paper.md").exists()
 
     def test_add_directory_calls_helper_for_each_file(self, tmp_path):
         kb_dir = self._setup_kb(tmp_path)
@@ -256,6 +294,46 @@ class TestAddCommand:
             assert "a.md" in called_names
             assert "b.txt" in called_names
             assert "ignore.xyz" not in called_names
+
+    def test_add_directory_keeps_sorted_compile_and_hash_registry_order(self, tmp_path):
+        from openkb.state import HashRegistry
+
+        kb_dir = self._setup_kb(tmp_path)
+        docs_dir = tmp_path / "docs"
+        docs_dir.mkdir()
+        contents = {"z-last": "# Last", "a-first": "# First", "b-middle": "# Middle"}
+        for name, text in contents.items():
+            (docs_dir / f"{name}.md").write_text(text)
+
+        seen = []
+
+        async def compile_noop(doc_name, source, *args, **kwargs):
+            assert source.read_text() == contents[doc_name]
+            seen.append(doc_name)
+
+        with (
+            patch("openkb.cli._find_kb_dir", return_value=kb_dir),
+            patch("openkb.agent.compiler.compile_short_doc", new=compile_noop),
+        ):
+            run = CliRunner().invoke(cli, ["add", str(docs_dir)])
+        assert run.exit_code == 0, run.output
+        expected = list(sorted(contents))
+        assert seen == expected
+        registry = HashRegistry(kb_dir / ".openkb" / "hashes.json").all_entries()
+        assert list(registry.items()) == [
+            (
+                HashRegistry.hash_file(docs_dir / f"{name}.md"),
+                {
+                    "name": f"{name}.md",
+                    "doc_name": name,
+                    "type": "md",
+                    "path": f"docs/{name}.md",
+                    "raw_path": f"raw/{name}.md",
+                    "source_path": f"wiki/sources/{name}.md",
+                },
+            )
+            for name in expected
+        ]
 
     def test_add_directory_stops_after_dirty_rollback(self, tmp_path):
         import pytest

@@ -1,14 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { useTranslation, Trans } from "react-i18next"
+import { toast } from "sonner"
 import {
   ArrowUp, BookOpen, ChevronDown, Cpu, X,
-  Presentation, Sparkles, Waypoints,
+  Paperclip, Presentation, Sparkles, Waypoints,
   type LucideIcon,
 } from "lucide-react"
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { listKbs, type KbSummary } from "@/api/kb"
+import ChatUploadDialog from "@/components/ChatUploadDialog"
 import { useCustomModels } from "@/lib/model-catalog"
 import { cn } from "@/lib/utils"
 
@@ -19,11 +21,8 @@ export interface SlashCommand {
 }
 
 /**
- * Slash commands for generators. Plain text (no command) is a grounded chat turn
- * that answers questions from the wiki — asking IS the default, so there is no
- * separate `/ask` command. `/html` is intentionally absent. KB-lifecycle actions
- * (recompile / add documents) deliberately live on the KB's own surface (the
- * settings gear + Documents pane), NOT here — chat is for Q&A and generation.
+ * Slash commands for generators and local document upload. Plain text (no
+ * command) is a grounded chat turn that answers questions from the wiki.
  *
  * `id`/`cmd`/`icon` are code; user-facing `label`/`desc` are looked up at render
  * time via `t(\`commands.${id}.label|desc\`)` (i18n `chat` namespace).
@@ -32,7 +31,18 @@ export const slashCommands: SlashCommand[] = [
   { id: "deck", cmd: "/deck", icon: Presentation },
   { id: "skill", cmd: "/skill", icon: Sparkles },
   { id: "visualize", cmd: "/visualize", icon: Waypoints },
+  { id: "add", cmd: "/add", icon: Paperclip },
 ]
+
+/** Commands this input handles itself (never sent as a chat turn). `/add`
+ *  opens the upload dialog in place — unlike deck/skill/visualize, it has no
+ *  backend "generator" endpoint and produces no chat message. */
+const LOCAL_COMMAND_IDS = new Set(["add"])
+
+function textToNoteFile(text: string): File {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-")
+  return new File([text], `chat-note-${stamp}.md`, { type: "text/markdown" })
+}
 
 /** Decorative accent colors, cycled by position — the API carries no color. */
 const DOTS = ["bg-blue-500", "bg-emerald-500", "bg-amber-500", "bg-violet-500", "bg-rose-500"]
@@ -61,6 +71,7 @@ export default function ChatInput({
   const [cmd, setCmd] = useState<SlashCommand | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
   const [idx, setIdx] = useState(0)
+  const [uploadDialog, setUploadDialog] = useState<{ kb: string; open: boolean; note?: File } | null>(null)
   const taRef = useRef<HTMLTextAreaElement>(null)
 
   useEffect(() => {
@@ -89,8 +100,26 @@ export default function ChatInput({
     if (autoFocus) taRef.current?.focus()
   }, [autoFocus])
 
+  /** Open the upload dialog. `noteText`, when given (from `/add <text>`), is
+   *  wrapped as a single Markdown file and auto-submitted through the same
+   *  upload pipeline as a picked file — see {@link ChatUploadDialog}. */
+  const openUpload = (noteText?: string) => {
+    if (disabled) return false
+    if (!kbId) {
+      toast.info(t("input.selectKb"))
+      return false
+    }
+    const note = noteText ? textToNoteFile(noteText) : undefined
+    setUploadDialog({ kb: kbId, open: true, note })
+    return true
+  }
+
   const pick = (c: SlashCommand) => {
-    setCmd(c)
+    if (LOCAL_COMMAND_IDS.has(c.id)) {
+      openUpload()
+    } else {
+      setCmd(c)
+    }
     setValue("")
     setMenuOpen(false)
     taRef.current?.focus()
@@ -98,8 +127,18 @@ export default function ChatInput({
 
   const send = () => {
     if (disabled) return
-    if (!value.trim() && !cmd) return
-    onSend(value.trim(), cmd)
+    const text = value.trim()
+    if (!text && !cmd) return
+    // The send button and Enter after dismissing the palette also accept
+    // `/add` (open the dialog) and `/add <text>` (save text as a note).
+    if (!cmd && /^\/add(?:\s|$)/i.test(text)) {
+      const note = value.trimStart().slice(4).replace(/^(?:\r?\n|[ \t])/, "")
+      if (!openUpload(note.trim() ? note : undefined)) return
+      setValue("")
+      taRef.current?.focus()
+      return
+    }
+    onSend(text, cmd)
     setValue("")
     setCmd(null)
     taRef.current?.focus()
@@ -254,6 +293,20 @@ export default function ChatInput({
           </button>
         </div>
       </div>
+      {uploadDialog && (
+        // Keyed on the KB captured at open time: switching the composer's KB
+        // while the dialog is open must not retarget an in-flight upload.
+        <ChatUploadDialog
+          key={uploadDialog.kb}
+          kb={uploadDialog.kb}
+          open={uploadDialog.open}
+          note={uploadDialog.note}
+          onOpenChange={(open) => {
+            setUploadDialog((prev) => (prev ? { ...prev, open } : prev))
+            if (!open) requestAnimationFrame(() => taRef.current?.focus())
+          }}
+        />
+      )}
     </div>
   )
 }

@@ -69,6 +69,16 @@ export function useUploadProgress(kb: string, refreshInventory: () => void) {
   const [conflict, setConflict] = useState(false)
   const request = useRef<AbortController | null>(null)
   const lastJobId = useRef<string | null>(null)
+  const [failedUploads, setFailedUploads] = useState<{ file: File; message?: string | null }[]>([])
+
+  const rememberFailures = useCallback((files: File[], outcome: UploadProgress) => {
+    setFailedUploads((previous) => [
+      ...previous.filter(({ file }) => !files.includes(file)),
+      ...files.flatMap((file, index) => outcome.files[index]?.status === 'failed'
+        ? [{ file, message: outcome.files[index].message ?? outcome.error }]
+        : []),
+    ])
+  }, [])
 
   const release = useCallback((controller: AbortController) => {
     if (request.current === controller) request.current = null
@@ -125,7 +135,7 @@ export function useUploadProgress(kb: string, refreshInventory: () => void) {
         // SSE stream for (its own job id, carried in via `tracked`) — never
         // for one merely restored on mount/reload or recovered after a 409.
         if (ownJobId && snapshot.id === ownJobId) notifyCompletion(snapshot)
-        return // Retain terminal progress without refetching or replaying toasts.
+        return snapshot // Retain terminal progress without refetching or replaying toasts.
       }
       tracked = snapshot
       failureDeadline = now() + 30
@@ -195,10 +205,12 @@ export function useUploadProgress(kb: string, refreshInventory: () => void) {
     try {
       if (controller.signal.aborted) return
       if (local.phase === 'done' || local.phase === 'error') {
+        rememberFailures(files, local)
         notifyCompletion(local)
         refreshInventory()
       } else if (local.id) {
-        await poll(controller.signal, local)
+        const outcome = await poll(controller.signal, local)
+        if (outcome && !controller.signal.aborted) rememberFailures(files, outcome)
       } else if (failure instanceof ApiError && failure.status === 409 &&
         (failure.detail as { code?: string } | undefined)?.code !== 'kb_deleting') {
         setConflict(true)
@@ -208,7 +220,9 @@ export function useUploadProgress(kb: string, refreshInventory: () => void) {
       } else {
         // No acceptance id: never mistake the last batch for this attempt.
         const message = failure instanceof ApiError ? failure.message : i18n.t('kb:upload.incompleteToast')
-        setProgress(finishWithError(local, message))
+        const outcome = finishWithError(local, message)
+        setProgress(outcome)
+        rememberFailures(files, outcome)
         toast.error(message)
       }
     } finally {
@@ -216,5 +230,9 @@ export function useUploadProgress(kb: string, refreshInventory: () => void) {
     }
   }
 
-  return { progress, checking, conflict, upload }
+  function retryFile(file: File) {
+    void upload([file])
+  }
+
+  return { progress, checking, conflict, upload, failedUploads, retryFile }
 }

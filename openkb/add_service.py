@@ -8,6 +8,7 @@ import os
 import time
 from collections import OrderedDict
 from pathlib import Path
+from threading import Event
 from typing import Any, AsyncIterator
 from uuid import uuid4
 
@@ -26,6 +27,7 @@ from openkb.config import LlmCredentialBundle, resolve_credential_bundle
 
 logger = logging.getLogger(__name__)
 
+MAX_CONCURRENT_COMPILES = 5
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 MAX_UPLOAD_FILE_BYTES = int(os.environ.get("OPENKB_MAX_UPLOAD_FILE_BYTES", str(100 * 1024 * 1024)))
 MAX_UPLOAD_REQUEST_BYTES = int(
@@ -106,9 +108,11 @@ async def _write_upload(
 
 
 async def _add_saved_file(
-    kb_dir: Path, saved_path: Path, original_name: str, *, bundle: LlmCredentialBundle
+    kb_dir: Path, saved_path: Path, original_name: str, *, bundle: LlmCredentialBundle, stop: Event
 ) -> AddFileItem:
-    result = await run_in_threadpool(_add_for_api, saved_path, kb_dir, bundle=bundle)
+    result = await run_in_threadpool(
+        _add_for_api, saved_path, kb_dir, bundle=bundle, _batch_stop=stop
+    )
     item = AddFileItem(**result.__dict__)
     item.original_name = original_name
     if item.status == "skipped":
@@ -128,7 +132,7 @@ class UploadJob:
         self.progress = AddProgressSnapshot(
             id=uuid4().hex,
             started_at=time.time(),
-            files=[AddProgressFile(name=name) for name in names],
+            files=[AddProgressFile(index=index, name=name) for index, name in enumerate(names)],
         )
         # Only the initiating SSE response consumes these frames. Status reads
         # the snapshot instead. The multipart file limit also bounds the frames.
@@ -246,20 +250,48 @@ class UploadRegistry:
         job.emit(
             "start", {"endpoint": "add", "kb": kb, "file_count": len(saved), "job_id": progress.id}
         )
-        items: list[AddFileItem] = []
-        try:
-            for index, (path, name) in enumerate(saved):
+        # Bound the whole per-file worker (including commit wait) so neither
+        # staging nor the number of processing rows exceeds the batch limit.
+        slots = asyncio.Semaphore(MAX_CONCURRENT_COMPILES)
+        stop = Event()
+
+        async def process(index: int, path: Path, name: str) -> AddFileItem | None:
+            async with slots:
+                if stop.is_set():
+                    return None
                 payload = {"original_name": name, "saved_path": str(path)}
                 job.emit("uploaded", payload)
                 progress.files[index].status = "processing"
-                job.emit("file_start", payload)
-                item = await _add_saved_file(kb_dir, path, name, bundle=bundle)
-                # Validate the progress state without changing the legacy result schema.
-                progress.files[index] = AddProgressFile.model_validate(
-                    {"name": name, "status": item.status, "message": item.message}
-                )
-                items.append(item)
-                job.emit("file_done", item.model_dump())
+                job.emit("file_start", {**payload, "index": index})
+                try:
+                    item = await _add_saved_file(kb_dir, path, name, bundle=bundle, stop=stop)
+                    progress.files[index] = AddProgressFile.model_validate(
+                        {
+                            "index": index,
+                            "name": name,
+                            "status": item.status,
+                            "message": item.message,
+                        }
+                    )
+                except Exception:
+                    stop.set()
+                    raise
+                job.emit("file_done", {**item.model_dump(), "index": index})
+                return item
+
+        try:
+            # Drain in-flight workers even on job failure, before unblocking
+            # a new upload or deletion. Gather returns results in upload order.
+            outcomes = await asyncio.gather(
+                *(process(index, path, name) for index, (path, name) in enumerate(saved)),
+                return_exceptions=True,
+            )
+            items: list[AddFileItem] = []
+            for outcome in outcomes:
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                if outcome is not None:
+                    items.append(outcome)
             progress.result = job.counts()
             result = AddResponse(kb=kb, files=items, **progress.result.model_dump())
             progress.phase = "done"
@@ -271,9 +303,10 @@ class UploadRegistry:
             logger.exception("Upload job %s failed", progress.id)
             progress.error = "Upload processing failed (see server logs)."
             progress.phase = "error"
-            for file in progress.files[len(items) :]:
-                file.status = "failed"
-                file.message = progress.error
+            for file in progress.files:
+                if file.status in ("pending", "processing"):
+                    file.status = "failed"
+                    file.message = progress.error
             progress.result = job.counts()
             message = exc.detail if isinstance(exc, HTTPException) else f"Add failed: {exc}"
             job.emit("error", {"message": message})

@@ -40,10 +40,11 @@
   "newSession": "Phiên mới",
   "inputPlaceholder": "Hỏi tiếp, hoặc gõ / để xem lệnh…",
   "commands": {
-    "paletteHeading": "Lệnh · trình tạo",
+    "paletteHeading": "Lệnh",
     "deck": { "label": "Tạo slide", "desc": "Biên dịch kiến thức thành một deck HTML đơn file" },
     "skill": { "label": "Chưng cất kỹ năng", "desc": "Tạo một Agent Skill có thể cài đặt" },
-    "visualize": { "label": "Đồ thị tri thức", "desc": "Tạo một đồ thị khái niệm tương tác" }
+    "visualize": { "label": "Đồ thị tri thức", "desc": "Tạo một đồ thị khái niệm tương tác" },
+    "add": { "label": "Thêm tài liệu", "desc": "Tải tệp hoặc thư mục lên kho kiến thức đang chọn", "destination": "Tài liệu sẽ được thêm vào “{{kb}}”." }
   },
   "input": {
     "cmdPlaceholder": "{{label}}: mô tả ý định của bạn…",

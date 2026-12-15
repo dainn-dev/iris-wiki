@@ -5,6 +5,8 @@ from __future__ import annotations
 import json as json_mod
 import logging
 import os
+import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -12,6 +14,8 @@ from typing import Any
 from pageindex import IndexConfig, PageIndexClient
 
 from openkb.config import resolve_concurrency, resolve_effective_config
+from openkb.locks import atomic_write_text
+from openkb.mutation import MutationSnapshot, _publish_staged_file
 from openkb.tree_renderer import render_summary_md
 
 logger = logging.getLogger(__name__)
@@ -139,16 +143,16 @@ def _write_long_doc_artifacts(
     """
     sources_dir = kb_dir / "wiki" / "sources"
     sources_dir.mkdir(parents=True, exist_ok=True)
-    (sources_dir / f"{doc_name}.json").write_text(
+    atomic_write_text(
+        sources_dir / f"{doc_name}.json",
         json_mod.dumps(pages, ensure_ascii=False, indent=2),
-        encoding="utf-8",
     )
 
     summaries_dir = kb_dir / "wiki" / "summaries"
     summaries_dir.mkdir(parents=True, exist_ok=True)
     summary_path = summaries_dir / f"{doc_name}.md"
-    summary_path.write_text(
-        render_summary_md(tree, doc_name, doc_id, description=description), encoding="utf-8"
+    atomic_write_text(
+        summary_path, render_summary_md(tree, doc_name, doc_id, description=description)
     )
     return summary_path
 
@@ -180,14 +184,17 @@ def _build_index_config(config: dict[str, Any]) -> IndexConfig:
     return IndexConfig(**kwargs)
 
 
-def index_long_document(pdf_path: Path, kb_dir: Path, doc_name: str | None = None) -> IndexResult:
+def index_long_document(
+    pdf_path: Path, kb_dir: Path, doc_name: str | None = None, *, staging_dir: Path | None = None
+) -> IndexResult:
     """Index a long PDF document using PageIndex and write wiki pages.
 
     ``doc_name`` is the collision-resistant wiki name used for all written
     artifacts; defaults to the PDF's stem for backward compatibility.
     """
     source_name = doc_name or pdf_path.stem
-    openkb_dir = kb_dir / ".openkb"
+    artifact_root = staging_dir if staging_dir is not None else kb_dir
+    openkb_dir = artifact_root / ".openkb"
     config = resolve_effective_config(kb_dir)[0]
 
     model: str = config.get("model", "gpt-5.4")
@@ -201,6 +208,17 @@ def index_long_document(pdf_path: Path, kb_dir: Path, doc_name: str | None = Non
         storage_path=str(openkb_dir),
         index_config=index_config,
     )
+    if not pageindex_api_key:
+        from pageindex.parser.pdf import PdfParser
+
+        from openkb.images import PDF_LOCK
+
+        class LockedPdfParser(PdfParser):
+            def parse(self, file_path: str, **kwargs):
+                with PDF_LOCK:
+                    return super().parse(file_path, **kwargs)
+
+        client.register_parser(LockedPdfParser())
     col = client.collection()
 
     # Add PDF (retry up to 3 times — PageIndex TOC accuracy is stochastic)
@@ -250,7 +268,7 @@ def index_long_document(pdf_path: Path, kb_dir: Path, doc_name: str | None = Non
         }
 
         # Write wiki/sources/ — per-page content
-        sources_dir = kb_dir / "wiki" / "sources"
+        sources_dir = artifact_root / "wiki" / "sources"
         sources_dir.mkdir(parents=True, exist_ok=True)
         images_dir = sources_dir / "images" / source_name
 
@@ -277,7 +295,7 @@ def index_long_document(pdf_path: Path, kb_dir: Path, doc_name: str | None = Non
             raise RuntimeError(f"No page content extracted for {pdf_path.name}")
 
         _write_long_doc_artifacts(
-            tree, all_pages, source_name, doc_id, kb_dir, description=description
+            tree, all_pages, source_name, doc_id, artifact_root, description=description
         )
         return IndexResult(doc_id=doc_id, description=description, tree=tree)
     except BaseException:
@@ -292,6 +310,74 @@ def index_long_document(pdf_path: Path, kb_dir: Path, doc_name: str | None = Non
                 "PageIndex cleanup of %s failed after error; blob may be orphaned", doc_id
             )
         raise
+
+
+def publish_staged_index(
+    staging_dir: Path, kb_dir: Path, doc_id: str, snapshot: MutationSnapshot
+) -> str:
+    """Publish one local PageIndex record, not the worker's entire database.
+
+    Cloud indexing has no local database. For local indexing, use the pinned
+    SDK's SQLite storage API to save the row and rebase its managed paths.
+    """
+    staged_root = staging_dir / ".openkb"
+    database = staged_root / "pageindex.db"
+    if not database.exists():
+        return doc_id
+
+    from pageindex.storage.sqlite import SQLiteStorage
+
+    # The SDK does not expose the raw row (hash and cached page text) via
+    # Collection. Read it from the private staging database, never the live DB.
+    with closing(sqlite3.connect(database)) as conn:
+        row = conn.execute(
+            "SELECT doc_name, doc_description, file_path, file_hash, doc_type, structure, pages "
+            "FROM documents WHERE collection_name = 'default' AND doc_id = ?",
+            (doc_id,),
+        ).fetchone()
+    if row is None:
+        raise RuntimeError(f"Missing staged PageIndex record: {doc_id}")
+    name, description, path, file_hash, doc_type, structure, pages = row
+    live_root = kb_dir / ".openkb"
+    staged_path = Path(path)
+    live_path = live_root / staged_path.relative_to(staged_root.resolve())
+    with SQLiteStorage(str(live_root / "pageindex.db")) as storage:
+        storage.get_or_create_collection("default")
+        existing_id = storage.find_document_by_hash("default", file_hash)
+        if existing_id:
+            return existing_id
+        staged_images = staged_path.with_suffix("")
+        live_images = live_path.with_suffix("")
+        # Register the paths before moving any blobs, including for crash recovery.
+        snapshot.track_new([live_path, live_images])
+        _publish_staged_file(staged_path, live_path)
+        for image in staged_images.rglob("*"):
+            if image.is_file():
+                _publish_staged_file(image, live_images / image.relative_to(staged_images))
+
+        def rebase(value: str) -> Any:
+            # Replace the JSON-escaped prefix, including on Windows.
+            return json_mod.loads(
+                value.replace(
+                    json_mod.dumps(str(staged_images), ensure_ascii=True)[1:-1],
+                    json_mod.dumps(str(live_images.resolve()), ensure_ascii=True)[1:-1],
+                )
+            )
+
+        storage.save_document(
+            "default",
+            doc_id,
+            {
+                "doc_name": name,
+                "doc_description": description,
+                "file_path": str(live_path.resolve()),
+                "file_hash": file_hash,
+                "doc_type": doc_type,
+                "structure": rebase(structure),
+                "pages": rebase(pages) if pages else None,
+            },
+        )
+    return doc_id
 
 
 # PageIndex's get_page_content rejects a single page range covering more than

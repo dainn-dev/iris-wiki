@@ -3,19 +3,20 @@ import { useNavigate, useParams } from 'react-router'
 import { useTranslation } from 'react-i18next'
 import * as Dialog from '@radix-ui/react-dialog'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { FileText, Link2, Loader2, Pencil, Upload, RefreshCw, Settings2, Trash2, Circle, CheckCircle2, CircleSlash2, XCircle, X, BookOpen } from 'lucide-react'
+import { FileText, Link2, Loader2, Pencil, RefreshCw, Settings2, Trash2, X, BookOpen } from 'lucide-react'
 import { toast } from 'sonner'
 import { deletePage, editPage, getDocumentSource, getKbInventory, getPage, getPageLinks, type DocumentSource, type KbInventory, type WikiDocument } from '@/api/wiki'
 import { removeDocument } from '@/api/maintenance'
 import { ApiError } from '@/api/client'
 import MarkdownView from '@/components/MarkdownView'
 import PageList from '@/components/PageList'
+import DocumentUploadControls from '@/components/DocumentUploadControls'
 import ConnectorCards from '@/components/ConnectorCards'
 import GdriveConnectorPanel from '@/components/GdriveConnectorPanel'
 import KbOverviewCards, { type Section } from '@/components/KbOverviewCards'
 import KbSettingsSheet from '@/components/KbSettingsSheet'
 import { useAnimatedSwitch } from '@/hooks/useAnimatedSwitch'
-import { useUploadProgress, type UploadProgress } from '@/hooks/useUploadProgress'
+import { useUploadProgress } from '@/hooks/useUploadProgress'
 import { useGdriveSync } from '@/lib/gdrive-sync-context'
 import { completedFileCount } from '@/lib/gdrive-sync-state'
 import { cn } from '@/lib/utils'
@@ -91,14 +92,6 @@ function pageTotal(inv: KbInventory): number {
 }
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
-
-/** Format a whole-seconds duration for the upload timer, e.g. `42s` or `1m 05s`. */
-function formatDuration(sec: number): string {
-  if (sec < 60) return `${sec}s`
-  const m = Math.floor(sec / 60)
-  const s = sec % 60
-  return `${m}m ${String(s).padStart(2, '0')}s`
-}
 
 export default function KbDetail() {
   const { id = '' } = useParams()
@@ -742,22 +735,6 @@ function IndexReader(props: ReaderProps) {
   )
 }
 
-/** Status glyph for one per-file upload row. */
-function UploadStatusIcon({ status }: { status: UploadProgress['files'][number]['status'] }) {
-  switch (status) {
-    case 'processing':
-      return <Loader2 className="w-3.5 h-3.5 animate-spin text-muted-foreground" />
-    case 'added':
-      return <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 dark:text-emerald-400" />
-    case 'skipped':
-      return <CircleSlash2 className="w-3.5 h-3.5 text-muted-foreground" />
-    case 'failed':
-      return <XCircle className="w-3.5 h-3.5 text-red-500 dark:text-red-400" />
-    default:
-      return <Circle className="w-3.5 h-3.5 text-muted-foreground/50" />
-  }
-}
-
 /** Read-only slide-out reader for a document's converted source text.
  *
  * Presentational: the parent (DocumentsPane) owns the fetch, per-hash cache,
@@ -910,64 +887,6 @@ function DocumentReaderDrawer({
   )
 }
 
-/** Per-file progress for the batch tracked by `useUploadProgress` — the
- *  live upload this tab started, or one restored from the server snapshot
- *  on mount/reload. `started_at`/`finished_at` are Unix seconds from the
- *  server contract; `transfer` (upload still in flight, pre-acceptance) has
- *  no server timestamp semantics but still carries a local `started_at`. */
-function UploadProgressPanel({ progress }: { progress: UploadProgress }) {
-  const { t } = useTranslation(['kb'])
-  const running = progress.phase === 'transfer' || progress.phase === 'running'
-  const [clock, setClock] = useState(() => Date.now() / 1000)
-  useEffect(() => {
-    if (!running) return
-    const timer = setInterval(() => setClock(Date.now() / 1000), 1000)
-    return () => clearInterval(timer)
-  }, [running])
-  const elapsedSec = Math.max(0, Math.floor((progress.finished_at ?? clock) - progress.started_at))
-  if (progress.files.length === 0 && !progress.error) return null
-  return (
-    <div className="mt-4">
-      <div className="flex items-center justify-between">
-        <h2 className="text-[13.5px] font-semibold text-foreground">
-          {t('kb:upload.progressHeading', { count: progress.files.length })}
-        </h2>
-        {(running || progress.phase === 'done') && (
-          <span className="text-[11.5px] text-muted-foreground tabular-nums shrink-0">
-            {running
-              ? t('kb:upload.elapsedRunning', { time: formatDuration(elapsedSec) })
-              : t('kb:upload.elapsedDone', { time: formatDuration(elapsedSec) })}
-          </span>
-        )}
-      </div>
-      <div className="mt-2 space-y-1.5">
-        {progress.files.map((f, i) => (
-          <div
-            key={`${i}-${f.name}`}
-            className="rounded-xl border border-[hsl(var(--glass-border))] glass-2 px-3 py-2 flex items-center gap-2.5"
-          >
-            <span className="shrink-0" aria-hidden="true">
-              <UploadStatusIcon status={!running && f.status === 'processing' ? 'pending' : f.status} />
-            </span>
-            <div className="min-w-0 flex-1">
-              <p className="text-[13px] text-foreground truncate" title={f.name}>{f.name}</p>
-              {f.message && <p className="text-[11.5px] text-muted-foreground break-words">{f.message}</p>}
-            </div>
-            <span className="text-[11.5px] text-muted-foreground shrink-0">
-              {!running && (f.status === 'pending' || f.status === 'processing')
-                ? t('kb:upload.fileStatus.unknown')
-                : t(`kb:upload.fileStatus.${f.status}`)}
-            </span>
-          </div>
-        ))}
-      </div>
-      {progress.error && (
-        <p role="alert" className="mt-2 text-[12px] text-red-600 dark:text-red-400">{progress.error}</p>
-      )}
-    </div>
-  )
-}
-
 /** Documents section: upload dropzone + uploaded-document list + remote
  *  connector cards. Moved verbatim from the old Sources tab body. */
 
@@ -987,11 +906,6 @@ function DocumentsPane({
   onDelete: (identifier: string) => Promise<void>
 }) {
   const { t } = useTranslation(['kb', 'common'])
-  const [dragActive, setDragActive] = useState(false)
-  const fileInputRef = useRef<HTMLInputElement>(null)
-  const { progress, checking, conflict, upload: onUpload } = upload
-  const busy = progress?.phase === 'transfer' || progress?.phase === 'running'
-  const blocked = checking || busy
   // Inline delete confirm: `confirmName` is the row awaiting confirmation;
   // `deletingName` is the row whose remove request is in flight.
   const [confirmName, setConfirmName] = useState<string | null>(null)
@@ -1073,55 +987,7 @@ function DocumentsPane({
           {t('kb:upload.note')}
         </p>
 
-        {/* Cancel the browser's default file drop even when this KB is busy. */}
-        <div onDragOver={(e) => {
-          e.preventDefault()
-          if (!blocked) setDragActive(true)
-        }} onDragLeave={() => setDragActive(false)} onDrop={(e) => {
-          e.preventDefault()
-          setDragActive(false)
-          if (!blocked) void onUpload(Array.from(e.dataTransfer.files))
-        }}>
-          <button
-            type="button"
-            disabled={blocked}
-            onClick={() => fileInputRef.current?.click()}
-            className={cn(
-              'mt-4 w-full rounded-2xl border-2 border-dashed px-6 py-9 grid place-items-center text-center transition-colors',
-              dragActive
-                ? 'border-accent-brand bg-accent-brand/5'
-                : 'border-[hsl(var(--glass-border))] enabled:hover:border-foreground/20 glass-2',
-              blocked ? 'opacity-70' : 'cursor-pointer',
-            )}
-          >
-            {blocked ? (
-              <span className="flex items-center gap-2 text-[13px] text-muted-foreground" role="status">
-                <Loader2 className="w-4 h-4 animate-spin" />
-                {checking ? t('kb:upload.checking') : progress?.phase === 'transfer'
-                  ? t('kb:upload.transferring') : t('kb:upload.processing')}
-              </span>
-            ) : (
-              <>
-                <Upload className="w-6 h-6 text-muted-foreground" />
-                <span className="mt-2 text-[13.5px] font-medium text-foreground">{t('kb:upload.dropzone')}</span>
-                <span className="mt-1 text-[12px] text-muted-foreground">{t('kb:upload.dropzoneHint')}</span>
-              </>
-            )}
-          </button>
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            disabled={blocked}
-            className="hidden"
-            onChange={(e) => {
-              if (!blocked) void onUpload(Array.from(e.target.files ?? []))
-              e.target.value = ''
-            }}
-          />
-        </div>
-        {conflict && <p role="status" className="mt-2 text-[12px] text-muted-foreground">{t('kb:upload.conflict')}</p>}
-        {progress && <UploadProgressPanel progress={progress} />}
+        <DocumentUploadControls upload={upload} />
 
         {/* Uploaded documents (real /api/v1/list) */}
         <div className="mt-6 flex items-center justify-between">

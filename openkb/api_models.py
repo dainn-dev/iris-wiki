@@ -135,6 +135,7 @@ class AddCounts(BaseModel):
 
 
 class AddProgressFile(BaseModel):
+    index: int = Field(ge=0)
     name: str
     status: Literal["pending", "processing", "added", "skipped", "failed"] = "pending"
     message: str | None = None

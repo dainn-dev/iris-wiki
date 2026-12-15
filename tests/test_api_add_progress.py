@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 
 import httpx
 import pytest
@@ -35,13 +36,39 @@ def upload_app(monkeypatch, kb_dir):
 
 
 @pytest.mark.asyncio
+async def test_rate_limit_details_are_safe_in_stream_and_snapshot(monkeypatch, upload_app):
+    class ProviderError(Exception):
+        status_code = 429
+
+    def fail_compile(*args, **kwargs):
+        raise ProviderError("private-provider-payload")
+
+    monkeypatch.setattr("openkb.cli._run_compile_with_retry", fail_compile)
+    transport = httpx.ASGITransport(app=upload_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            ADD,
+            data={"kb": "upload-kb", "stream": "true"},
+            files=[_upload("limited.md", b"# Test document\n\nA test note.")],
+            headers=AUTH,
+        )
+        snapshot = await client.get(ACTIVE, params={"kb": "upload-kb"}, headers=AUTH)
+    assert response.status_code == snapshot.status_code == 200
+    assert "event: file_done" in response.text
+    assert "HTTP 429" in response.text
+    assert snapshot.json()["files"][0]["status"] == "failed"
+    assert "HTTP 429" in snapshot.json()["files"][0]["message"]
+    assert "private-provider-payload" not in response.text + snapshot.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [True, False], ids=["sse-disconnect", "json-waiter-cancel"])
 async def test_accepted_upload_outlives_waiter(monkeypatch, kb_dir, upload_app, stream):
     processing = asyncio.Event()
     release = asyncio.Event()
     calls = []
 
-    async def fake_add(kb, path, name, *, bundle):
+    async def fake_add(kb, path, name, *, bundle, stop):
         assert kb == kb_dir
         calls.append((path.name, path.read_bytes()))
         if len(calls) == 1:
@@ -120,8 +147,13 @@ async def test_accepted_upload_outlives_waiter(monkeypatch, kb_dir, upload_app, 
                 "result": None,
                 "error": None,
                 "files": [
-                    {"name": "same.md", "status": "processing", "message": None},
-                    {"name": "same.md", "status": "pending", "message": None},
+                    {"index": 0, "name": "same.md", "status": "processing", "message": None},
+                    {
+                        "index": 1,
+                        "name": "same.md",
+                        "status": "failed",
+                        "message": "compile failed",
+                    },
                 ],
             }
             assert isinstance(snapshot["id"], str) and snapshot["id"]
@@ -165,8 +197,8 @@ async def test_accepted_upload_outlives_waiter(monkeypatch, kb_dir, upload_app, 
         assert final["error"] is None
         assert final["result"] == {"added_count": 1, "skipped_count": 0, "failed_count": 1}
         assert final["files"] == [
-            {"name": "same.md", "status": "added", "message": "ok"},
-            {"name": "same.md", "status": "failed", "message": "compile failed"},
+            {"index": 0, "name": "same.md", "status": "added", "message": "ok"},
+            {"index": 1, "name": "same.md", "status": "failed", "message": "compile failed"},
         ]
         assert calls == [("same.md", b"one"), ("same-1.md", b"two")]
 
@@ -179,7 +211,7 @@ async def test_terminal_error_and_retention(monkeypatch, kb_dir, upload_app):
     register_kb_alias("second", second_kb)
     monkeypatch.setattr(add_service, "_MAX_TERMINAL_SNAPSHOTS", 1)
 
-    def fake_add(path, kb, *, bundle):
+    def fake_add(path, kb, *, bundle, _batch_stop=None):
         if path.name == "broken.md":
             raise RuntimeError(f"read failed: {path}")
         return AddFileResult(path.name, None, "skipped", "duplicate")
@@ -192,19 +224,20 @@ async def test_terminal_error_and_retention(monkeypatch, kb_dir, upload_app):
             ADD, data={"kb": "upload-kb"}, files=[_upload("broken.md"), _upload("unreached.md")]
         )
         assert broken.status_code == 200
-        assert [chunk.splitlines()[0] for chunk in broken.text.strip().split("\n\n")] == [
-            "event: start",
-            "event: uploaded",
-            "event: file_start",
-            "event: error",
-            "event: done",
-        ]
+        events = [chunk.splitlines()[0] for chunk in broken.text.strip().split("\n\n")]
+        # An already-running sibling can finish even on a batch-level error.
+        assert events[0] == "event: start"
+        assert events.count("event: uploaded") == 2
+        assert events.count("event: file_start") == 2
+        assert "event: error" in events
+        assert events[-1] == "event: done"
         error = (await client.get(ACTIVE, params={"kb": "upload-kb"})).json()
         assert error["phase"] == "error" and error["error"]
         assert str(kb_dir) not in json.dumps(error)
         assert error["finished_at"] >= error["started_at"]
-        assert error["result"] == {"added_count": 0, "skipped_count": 0, "failed_count": 2}
-        assert [item["status"] for item in error["files"]] == ["failed", "failed"]
+        assert error["result"] == {"added_count": 0, "skipped_count": 1, "failed_count": 1}
+        assert [item["status"] for item in error["files"]] == ["failed", "skipped"]
+        assert [item["index"] for item in error["files"]] == [0, 1]
 
         replacement = await client.post(
             ADD, data={"kb": "upload-kb", "stream": "false"}, files=[_upload("replacement.md")]
@@ -214,7 +247,7 @@ async def test_terminal_error_and_retention(monkeypatch, kb_dir, upload_app):
         assert retained["id"] != error["id"]
         assert retained["phase"] == "done"
         assert retained["files"] == [
-            {"name": "replacement.md", "status": "skipped", "message": "duplicate"}
+            {"index": 0, "name": "replacement.md", "status": "skipped", "message": "duplicate"}
         ]
 
         response = await client.post(ADD, data={"kb": "second"}, files=[_upload("second.md")])
@@ -229,7 +262,7 @@ async def test_terminal_error_and_retention(monkeypatch, kb_dir, upload_app):
 async def test_delete_blocks_upload_and_forgets_snapshot(monkeypatch, kb_dir, upload_app):
     from openkb import api_kbs_router
 
-    def fake_add(path, kb, *, bundle):
+    def fake_add(path, kb, *, bundle, _batch_stop=None):
         return AddFileResult(path.name, None, "skipped", "duplicate")
 
     monkeypatch.setattr(add_service, "_add_for_api", fake_add)
@@ -272,3 +305,137 @@ async def test_delete_blocks_upload_and_forgets_snapshot(monkeypatch, kb_dir, up
         fresh = await client.get(ACTIVE, params=upload)
         assert fresh.status_code == 200 and fresh.json() is None
         assert (await client.post(ADD, data=upload, files=[_upload("new.md")])).status_code == 200
+
+
+def _sse(response):
+    return [
+        (event.removeprefix("event: "), json.loads(data.removeprefix("data: ")))
+        for event, data in (block.splitlines() for block in response.text.strip().split("\n\n"))
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_upload_compiles_at_most_five_and_preserves_order(
+    monkeypatch, kb_dir, upload_app, stream
+):
+    from openkb.locks import atomic_write_text, kb_ingest_lock_held
+
+    names = [f"doc-{i}.md" for i in range(7)]
+    entered = asyncio.Queue()
+    releases = [threading.Event() for _ in names]
+    running = set()
+    peak = 0
+    guard = threading.Lock()
+    loop = asyncio.get_running_loop()
+
+    async def compile_doc(doc_name, source, kb, model, **kwargs):
+        nonlocal peak
+        index = int(doc_name.split("-")[-1])
+        assert kb == kb_dir and kwargs["defer_writes"]
+        assert not kb_ingest_lock_held(kb / ".openkb")
+        assert source.read_text() == f"# Doc {index}"
+        with guard:
+            running.add(index)
+            peak = max(peak, len(running))
+        loop.call_soon_threadsafe(entered.put_nowait, index)
+        try:
+            assert releases[index].wait(10)
+        finally:
+            with guard:
+                running.remove(index)
+
+        def apply():
+            assert kb_ingest_lock_held(kb / ".openkb")
+            atomic_write_text(kb / "wiki" / "summaries" / names[index], f"# Summary {index}")
+
+        return apply
+
+    monkeypatch.setattr("openkb.agent.compiler.compile_short_doc", compile_doc)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=upload_app), base_url="http://test", headers=AUTH
+    ) as client:
+        params = {"kb": "upload-kb"}
+        request = asyncio.create_task(
+            client.post(
+                ADD,
+                data={**params, "stream": str(stream).lower()},
+                files=[_upload(name, f"# Doc {i}".encode()) for i, name in enumerate(names)],
+            )
+        )
+        try:
+            assert {await asyncio.wait_for(entered.get(), 5) for _ in range(5)} == set(range(5))
+            snapshot = (await client.get(ACTIVE, params=params)).json()
+            assert [f["status"] for f in snapshot["files"]] == ["processing"] * 5 + ["pending"] * 2
+            assert not list((kb_dir / "wiki" / "summaries").glob("*.md"))
+            # Finish index 4 first; it must commit without waiting for index 0.
+            releases[4].set()
+            assert await asyncio.wait_for(entered.get(), 5) == 5
+            snapshot = (await client.get(ACTIVE, params=params)).json()
+            assert [(f["index"], f["name"]) for f in snapshot["files"]] == list(enumerate(names))
+            assert [f["status"] for f in snapshot["files"]] == [
+                "processing",
+                "processing",
+                "processing",
+                "processing",
+                "added",
+                "processing",
+                "pending",
+            ]
+        finally:
+            for release in releases:
+                release.set()
+            response = await asyncio.wait_for(request, 10)
+        assert response.status_code == 200
+        assert peak == add_service.MAX_CONCURRENT_COMPILES == 5
+        if stream:
+            events = _sse(response)
+            starts = [data for event, data in events if event == "file_start"]
+            assert sorted((d["index"], d["original_name"]) for d in starts) == list(
+                enumerate(names)
+            )
+            dones = [data for event, data in events if event == "file_done"]
+            assert dones[0]["index"] == 4
+            assert sorted((d["index"], d["original_name"], d["status"]) for d in dones) == [
+                (i, name, "added") for i, name in enumerate(names)
+            ]
+            result = next(data for event, data in events if event == "final")
+        else:
+            result = response.json()
+        assert [f["original_name"] for f in result["files"]] == names
+        assert all("index" not in f for f in result["files"])
+        final = (await client.get(ACTIVE, params=params)).json()
+        assert final["phase"] == "done" and result["added_count"] == 7
+        assert [(f["index"], f["name"], f["status"]) for f in final["files"]] == [
+            (i, name, "added") for i, name in enumerate(names)
+        ]
+
+
+@pytest.mark.asyncio
+async def test_overlapping_duplicate_upload_commits_only_once(monkeypatch, kb_dir, upload_app):
+    barrier = threading.Barrier(2, timeout=5)
+
+    async def compile_doc(*args, **kwargs):
+        # Both workers passed the converter's hash check before either commits.
+        barrier.wait()
+
+    monkeypatch.setattr("openkb.agent.compiler.compile_short_doc", compile_doc)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=upload_app), base_url="http://test", headers=AUTH
+    ) as client:
+        response = await client.post(
+            ADD,
+            data={"kb": "upload-kb"},
+            files=[_upload("a.md"), _upload("b.md")],
+        )
+        snapshot = (await client.get(ACTIVE, params={"kb": "upload-kb"})).json()
+    assert response.status_code == 200
+    done = sorted((d for e, d in _sse(response) if e == "file_done"), key=lambda d: d["index"])
+    assert [(d["index"], d["original_name"]) for d in done] == [(0, "a.md"), (1, "b.md")]
+    assert sorted(d["status"] for d in done) == ["added", "skipped"]
+    assert [f["status"] for f in snapshot["files"]] == [d["status"] for d in done]
+    winner = next(d for d in done if d["status"] == "added")
+    assert sorted(p.name for p in (kb_dir / "raw").iterdir()) == [winner["original_name"]]
+    hashes = json.loads((kb_dir / ".openkb" / "hashes.json").read_text())
+    assert [meta["name"] for meta in hashes.values()] == [winner["original_name"]]
+    assert not list((kb_dir / ".openkb" / "staging").iterdir())

@@ -653,7 +653,7 @@ def test_add_endpoint_uploads_and_adds_multiple_files(monkeypatch, kb_dir):
     assert response.status_code == 200
     assert paper_path.read_bytes() == b"# Paper"
     assert not notes_path.exists()
-    assert calls == [(paper_path, kb_dir), (notes_path, kb_dir)]
+    assert set(calls) == {(paper_path, kb_dir), (notes_path, kb_dir)}
     assert response.json() == {
         "kb": kb,
         "files": [

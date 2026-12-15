@@ -40,10 +40,11 @@
   "newSession": "New session",
   "inputPlaceholder": "Ask a follow-up, or type / for commands…",
   "commands": {
-    "paletteHeading": "Commands · generators",
+    "paletteHeading": "Commands",
     "deck": { "label": "Generate slides", "desc": "Compile knowledge into a single-file HTML deck" },
     "skill": { "label": "Distill a skill", "desc": "Generate an installable Agent Skill" },
-    "visualize": { "label": "Knowledge graph", "desc": "Generate an interactive concept graph" }
+    "visualize": { "label": "Knowledge graph", "desc": "Generate an interactive concept graph" },
+    "add": { "label": "Add documents", "desc": "Upload files or a folder into this knowledge base", "destination": "Uploads go into \"{{kb}}\"." }
   },
   "input": {
     "cmdPlaceholder": "{{label}}: describe your intent…",
