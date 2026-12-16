@@ -21,6 +21,7 @@ Optional environment variables:
 
 - `OPENKB_KB_ROOT` — where REST-created knowledge bases are stored (default `~/.config/openkb/kbs`).
 - `OPENKB_API_TOKEN` — set it to require bearer auth (see [Authentication](#authentication-and-common-behavior)); leave unset for open local use.
+- `OPENKB_MAX_RESTORE_BYTES` / `OPENKB_MAX_RESTORE_UNCOMPRESSED_BYTES` — size limits for restoring a backup (see [backup and restore](../../docs/backup-restore.md#rest-api)).
 
 > **From a source checkout?** The built bundle (`openkb/web/`) is git-ignored, so an editable install (`pip install -e ".[web]"`) has no UI until you build it once: `cd frontend && npm install && npm run build` (outputs to `openkb/web/`). Or run the Vite dev server with `npm run dev` (it proxies `/api` to a running `openkb-web`). Without the bundle, `openkb-web` serves only the REST API under `/api/v1` and `/` returns a 404.
 

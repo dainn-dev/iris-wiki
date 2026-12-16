@@ -4058,6 +4058,8 @@ async def run_lint_report(
     }
 
 
+from openkb.backup_cli import register_backup_commands
 from openkb.connectors.cli import register_connector_commands
 
 register_connector_commands(cli)
+register_backup_commands(cli)

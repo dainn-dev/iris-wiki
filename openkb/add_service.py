@@ -178,7 +178,7 @@ class UploadRegistry:
     """One upload per resolved KB path; only accessed on the app's event loop."""
 
     def __init__(self) -> None:
-        self._staging: set[Path] = set()
+        self._staging: dict[Path, asyncio.Event] = {}
         self._running: dict[Path, UploadJob] = {}
         self._finished: OrderedDict[Path, tuple[float, AddProgressSnapshot]] = OrderedDict()
         # Paths with a KB-lifecycle operation (delete) in flight. Set BEFORE
@@ -186,12 +186,19 @@ class UploadRegistry:
         # also gets 409, instead of racing a detached upload worker against rmtree.
         self._blocked: set[Path] = set()
 
-    def block_new(self, kb_dir: Path) -> None:
-        if kb_dir in self._staging or kb_dir in self._running:
+    def block_new(self, kb_dir: Path, *, drain: bool = False) -> None:
+        if not drain and (kb_dir in self._staging or kb_dir in self._running):
             raise HTTPException(status_code=409, detail="An upload is already running for this KB.")
         if kb_dir in self._blocked:
             raise HTTPException(status_code=409, detail="This KB is already being deleted.")
         self._blocked.add(kb_dir)
+
+    async def drain(self, kb_dir: Path) -> None:
+        """Wait for staging and detached processing after blocking new uploads."""
+        if ready := self._staging.get(kb_dir):
+            await ready.wait()
+        if job := self._running.get(kb_dir):
+            await asyncio.shield(job.task)
 
     def allow_new(self, kb_dir: Path) -> None:
         self._blocked.discard(kb_dir)
@@ -215,7 +222,7 @@ class UploadRegistry:
 
         # Claim before touching raw/ and release on all pre-acceptance failures.
         # No request-owned UploadFile reaches the detached worker.
-        self._staging.add(kb_dir)
+        self._staging[kb_dir] = asyncio.Event()
         saved: list[tuple[Path, str]] = []
         try:
             bundle = resolve_credential_bundle(kb_dir)
@@ -236,7 +243,7 @@ class UploadRegistry:
                 path.unlink(missing_ok=True)
             raise
         finally:
-            self._staging.remove(kb_dir)
+            self._staging.pop(kb_dir).set()
 
     async def _run(
         self,

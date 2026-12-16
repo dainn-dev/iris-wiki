@@ -41,7 +41,7 @@ function checkBaseSafety(): void {
   }
 }
 
-function baseUrl(): string {
+export function baseUrl(): string {
   // Called by every request helper below (JSON, blob, SSE), so this is the one
   // place the base/token is first used — the right spot for the advisory.
   checkBaseSafety()
@@ -61,10 +61,36 @@ export class ApiError extends Error {
    *  is kept here so callers can read the structured fields (candidates, etc.).
    *  `undefined` for string-detail errors (404) and network failures. */
   detail?: unknown
+  /** Top-level machine-readable code, when supplied separately from `detail`. */
+  code?: string
   constructor(status: number, message: string) {
     super(message)
     this.status = status
   }
+}
+
+/** Shared by JSON fetches and multipart uploads with XHR progress. */
+export function parseApiError(status: number, statusText: string, body?: unknown): ApiError {
+  if (status === 401) unauthorizedHandler?.()
+  let message = `${status} ${statusText}`
+  let structured: unknown
+  let code: string | undefined
+  if (body && typeof body === "object") {
+    const { detail, code: rawCode } = body as { detail?: unknown; code?: unknown }
+    if (typeof rawCode === "string") code = rawCode
+    if (typeof detail === "string") {
+      message = detail
+    } else if (detail && typeof detail === "object" && typeof (detail as { message?: unknown }).message === "string") {
+      message = (detail as { message: string }).message
+      structured = detail
+    } else {
+      message = JSON.stringify(detail ?? body)
+    }
+  }
+  const error = new ApiError(status, message)
+  error.detail = structured
+  error.code = code
+  return error
 }
 
 interface FetchOpts extends Pick<RequestInit, "method" | "signal" | "cache"> {
@@ -86,31 +112,9 @@ export async function apiFetch<T>(path: string, opts: FetchOpts = {}): Promise<T
     cache: opts.cache,
   })
 
-  if (res.status === 401) unauthorizedHandler?.()
   if (!res.ok) {
-    let detail = `${res.status} ${res.statusText}`
-    let structured: unknown
-    try {
-      const j = await res.json()
-      const d = j.detail
-      if (typeof d === "string") {
-        // Plain-string detail (e.g. 404 "Document not found.") — unchanged path.
-        detail = d
-      } else if (d && typeof d === "object" && typeof (d as { message?: unknown }).message === "string") {
-        // Structured detail (e.g. 409 multiple-match `{ message, candidates }`):
-        // surface the human message, and keep the object so callers can read the
-        // structured fields instead of seeing a raw JSON blob.
-        detail = (d as { message: string }).message
-        structured = d
-      } else {
-        detail = JSON.stringify(d ?? j)
-      }
-    } catch {
-      // keep default message
-    }
-    const err = new ApiError(res.status, detail)
-    err.detail = structured
-    throw err
+    const body: unknown = await res.json().catch(() => undefined)
+    throw parseApiError(res.status, res.statusText, body)
   }
 
   const ct = res.headers.get("content-type") || ""

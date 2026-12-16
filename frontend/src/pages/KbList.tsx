@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { useTranslation } from 'react-i18next'
 import { Plus, FileText } from 'lucide-react'
 import { listKbs, type KbSummary } from '@/api/kb'
 import CreateKbDialog from '@/components/CreateKbDialog'
+import RestoreBackupDialog from '@/components/RestoreBackupDialog'
 import { cn } from '@/lib/utils'
 
 /** Decorative accent colors, cycled by position — the API carries no color. */
@@ -19,11 +20,18 @@ export default function KbList() {
   const formatCompile = (last: string | null): string =>
     last ? t('updatedAt', { date: last.replace('T', ' ').slice(0, 16) }) : t('notCompiled')
 
-  useEffect(() => {
+  const refresh = useCallback(() => {
     listKbs()
       .then(r => setKbs(r.knowledge_bases))
       .catch(() => setKbs([]))
   }, [])
+
+  useEffect(() => {
+    refresh()
+    // A restored KB reaches here via the same signal CreateKbDialog fires.
+    window.addEventListener('openkb:reload-kbs', refresh)
+    return () => window.removeEventListener('openkb:reload-kbs', refresh)
+  }, [refresh])
 
   return (
     <div className="h-full overflow-y-auto">
@@ -31,16 +39,19 @@ export default function KbList() {
         {/* pr-28 reserves the global top-right chrome lane (theme pill + future
             i18n switcher, see App.tsx) so 新建知识库 never sits under the pill.
             Only this control row reserves — the card grid below keeps full width. */}
-        <div className="flex items-end justify-between anim-fade-up pr-28">
+        <div className="flex flex-wrap items-end justify-between gap-4 anim-fade-up pr-28">
           <div>
             <h1 className="text-[22px] font-extrabold tracking-tight text-foreground">{t('title')}</h1>
             <p className="mt-1 text-[13px] text-muted-foreground">{t('subtitle')}</p>
           </div>
-          <CreateKbDialog>
-            <button className="inline-flex items-center gap-1.5 h-9 px-4 rounded-xl bg-accent-brand text-white text-[13px] font-medium hover:opacity-90 shadow-sm transition duration-fast ease-out-apple active:scale-[0.97]">
-              <Plus className="w-4 h-4" />{t('common:actions.newKb')}
-            </button>
-          </CreateKbDialog>
+          <div className="flex items-center gap-2.5">
+            <RestoreBackupDialog />
+            <CreateKbDialog>
+              <button className="inline-flex items-center gap-1.5 h-9 px-4 rounded-xl bg-accent-brand text-white text-[13px] font-medium hover:opacity-90 shadow-sm transition duration-fast ease-out-apple active:scale-[0.97]">
+                <Plus className="w-4 h-4" />{t('common:actions.newKb')}
+              </button>
+            </CreateKbDialog>
+          </div>
         </div>
 
         <div className="mt-6 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-4">

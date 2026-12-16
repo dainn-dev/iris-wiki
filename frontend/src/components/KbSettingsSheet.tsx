@@ -18,6 +18,7 @@ import { cn } from '@/lib/utils'
 import { UnLanguageDatalist, UN_LANG_LIST_ID } from '@/components/UnLanguageDatalist'
 import { ModelListDatalist, MODEL_LIST_ID } from '@/components/ModelListDatalist'
 import EntityTypesEditor from '@/components/EntityTypesEditor'
+import KbBackupSection from '@/components/KbBackupSection'
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
@@ -118,6 +119,7 @@ export default function KbSettingsSheet({
                 <div className="flex-1 min-h-0 overflow-y-auto scroll-edge-top px-4 py-4 space-y-6">
                   <KbConfigSection kb={kb} />
                   <KbMaintenanceSection kb={kb} open={open} docCount={docCount} onChanged={onChanged} />
+                  <KbBackupSection kb={kb} />
                   <KbDangerSection kb={kb} onDeleted={onDeleted} />
                 </div>
               </motion.aside>

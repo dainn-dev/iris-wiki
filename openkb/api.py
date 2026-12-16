@@ -28,6 +28,7 @@ from openkb.agent.chat import build_chat_session_agent, iter_chat_turn_events
 from openkb.agent.chat_session import delete_session, list_sessions, load_session
 from openkb.agent.query import build_run_config_from_bundle, run_query
 from openkb.api_add_router import add_router
+from openkb.api_backup_router import backup_router
 from openkb.api_config import apply_kb_config_patch, read_kb_config
 from openkb.api_config_router import config_router
 from openkb.api_connectors_router import connectors_router
@@ -90,6 +91,7 @@ from openkb.api_models import (
 )
 from openkb.api_output import output_router
 from openkb.api_pages_router import pages_router
+from openkb.backup_service import TransferRegistry
 from openkb.cli import (
     get_kb_list,
     get_kb_status,
@@ -123,6 +125,7 @@ def create_app() -> FastAPI:
     registry = WatchRegistry()
     gdrive_registry = GDriveSyncRegistry()
     upload_registry = UploadRegistry()
+    backup_registry = TransferRegistry()
 
     # Per-KB asyncio locks for async mutation endpoints (lint/recompile).
     # kb_ingest_lock tracks reentrancy in threading.local, but the event loop
@@ -152,6 +155,7 @@ def create_app() -> FastAPI:
                 "This is fine for local use; set OPENKB_API_TOKEN to require a "
                 "bearer token before exposing the server on a reachable interface."
             )
+        await run_in_threadpool(backup_registry.sweep_startup)
         gdrive_registry.resume_all()
         try:
             yield
@@ -163,9 +167,11 @@ def create_app() -> FastAPI:
     app = FastAPI(title="OpenKB API", lifespan=lifespan)
     app.state.gdrive_registry = gdrive_registry
     app.state.upload_registry = upload_registry
+    app.state.backup_registry = backup_registry
 
     _configure_cors(app)
     app.include_router(add_router)
+    app.include_router(backup_router)
     app.include_router(graph_router)
     app.include_router(output_router)
     app.include_router(config_router)

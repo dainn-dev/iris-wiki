@@ -3,6 +3,7 @@
     "model": "Mô hình",
     "general": "Chung",
     "conn": "Nguồn dữ liệu",
+    "backup": "Sao lưu & khôi phục",
     "about": "Giới thiệu"
   },
   "savedToast": "Đã lưu mặc định toàn cục",

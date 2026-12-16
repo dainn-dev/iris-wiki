@@ -6,6 +6,7 @@ humans steer, agents execute. Optimize changes for agent legibility.
 
 ## Read next
 - `docs/golden-principles.md` — mechanical rules to follow (enforced where possible).
+- `docs/backup-restore.md` — backup/restore behavior and archive contents.
 - `docs/internal/superpowers/{specs,plans}/` — design history & plans *(maintainer-local, not in git)*.
 - `README.md` — user-facing overview and commands.
 
@@ -37,6 +38,7 @@ humans steer, agents execute. Optimize changes for agent legibility.
 - `agent/skills.py`, `agent/skill_runner.py`, `skill/` — Skill Factory.
 - `deck/`, `templates/`, `prompts/` — deck output, templates, prompt assets.
 - `connectors/` — Google Drive folder sync (OAuth + service account).
+- `backup.py`, `backup_bundle.py`, `backup_cli.py`, `_backup_*.py` — portable backup/restore of one KB or the whole installation (see `docs/backup-restore.md`).
 
 ## Hard invariants
 - Deps are pinned **exactly** (supply-chain caution). Vet before bumping.

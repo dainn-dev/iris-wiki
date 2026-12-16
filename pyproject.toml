@@ -50,6 +50,7 @@ dependencies = [
     "prompt_toolkit==3.0.52",
     "rich==15.0.0",
     "portalocker==3.2.0",
+    "cryptography==48.0.0",
 ]
 
 [project.urls]

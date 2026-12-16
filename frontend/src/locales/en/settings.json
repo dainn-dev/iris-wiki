@@ -3,6 +3,7 @@
     "model": "Model",
     "general": "General",
     "conn": "Data sources",
+    "backup": "Backup & restore",
     "about": "About"
   },
   "savedToast": "Global defaults saved",

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Cpu, FolderCog, Cloud, Info, Loader2, Save, KeyRound, Trash2 } from 'lucide-react'
+import { Cpu, FolderCog, Cloud, Info, Loader2, Save, KeyRound, Trash2, Archive } from 'lucide-react'
 import { toast } from 'sonner'
 import { getGlobalConfig, patchGlobalConfig, type CustomModel, type GlobalConfig, type GlobalConfigPatch } from '@/api/config'
 import { listKbs, type KbSummary } from '@/api/kb'
@@ -8,6 +8,7 @@ import ConnectorCards from '@/components/ConnectorCards'
 import GdriveConnectorPanel from '@/components/GdriveConnectorPanel'
 import AboutTab from '@/components/AboutTab'
 import EntityTypesEditor from '@/components/EntityTypesEditor'
+import InstallationBackupSection from '@/components/InstallationBackupSection'
 import { Switch } from '@/components/ui/switch'
 import { cn } from '@/lib/utils'
 import { UnLanguageDatalist, UN_LANG_LIST_ID } from '@/components/UnLanguageDatalist'
@@ -22,6 +23,7 @@ const subtabs = [
   { id: 'model', icon: Cpu },
   { id: 'general', icon: FolderCog },
   { id: 'conn', icon: Cloud },
+  { id: 'backup', icon: Archive },
   { id: 'about', icon: Info },
 ] as const
 
@@ -83,7 +85,9 @@ export default function Settings() {
     setCustomModels(c.custom_models ?? [])
   }, [])
 
-  // Fetch the global defaults once on mount.
+  const [restoreRevision, setRestoreRevision] = useState(0)
+
+  // Fetch the global defaults on mount and after an installation restore.
   useEffect(() => {
     let cancelled = false
     setLoading(true)
@@ -95,7 +99,7 @@ export default function Settings() {
     return () => {
       cancelled = true
     }
-  }, [applyConfig])
+  }, [applyConfig, restoreRevision])
 
   useEffect(() => {
     let cancelled = false
@@ -117,7 +121,7 @@ export default function Settings() {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [restoreRevision])
 
   /**
    * Diff the form against the baseline into a minimal merge-patch. The three
@@ -460,6 +464,13 @@ export default function Settings() {
             )}
             <GdriveConnectorPanel kb={connKb} />
             <ConnectorCards />
+          </div>
+        )}
+
+        {/* ---------- Backup & restore ---------- */}
+        {tab === 'backup' && (
+          <div className="mt-5">
+            <InstallationBackupSection onRestored={() => setRestoreRevision((r) => r + 1)} />
           </div>
         )}
 

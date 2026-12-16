@@ -63,6 +63,10 @@ description of what they do; let the user run them:
 - `openkb lint --fix` — auto-edits wiki pages
 - `openkb init` — one-time KB setup
 - `openkb use <path>` — set the default KB
+- `openkb backup [--all]` — writes an archive that can contain
+  credentials; prompts for a passphrase
+- `openkb restore <file>` — creates knowledge bases and can change
+  global settings
 
 Also: never directly `Edit`/`Write` any file under `<kb>/wiki/` or
 `<kb>/.openkb/`. That's the user's curated content (and openkb's

@@ -12,15 +12,16 @@ import logging
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from openkb.cli import _add_for_api, run_remove_for_api
 from openkb.config import resolve_credential_bundle
 from openkb.connectors.gdrive import DriveFile, GdriveError, download_file, list_ingestible_files
-from openkb.connectors.store import FileRecord, GdriveState, load_state, save_state
+from openkb.connectors.store import FileRecord, GdriveState, has_credentials, load_state, save_state
 
 logger = logging.getLogger(__name__)
 
@@ -209,6 +210,7 @@ class SyncerState:
     worker_thread: threading.Thread | None = None
     running: threading.Event = field(default_factory=threading.Event)
     wake: threading.Event = field(default_factory=threading.Event)
+    paused: threading.Event = field(default_factory=threading.Event)
     sync_lock: threading.Lock = field(default_factory=threading.Lock)
     # Set (via ``stop``) to abort an in-flight poll between files.
     cancelled: threading.Event = field(default_factory=threading.Event)
@@ -290,6 +292,8 @@ def _run_poll(
     # The snapshot is registered only after sync_lock is held so a poll queued
     # behind a manual sync can't overwrite that sync's "running" snapshot.
     with syncer.sync_lock:
+        if syncer.paused.is_set() or not syncer.running.is_set():
+            return None
         progress = syncer.progress_factory() if syncer.progress_factory is not None else None
 
         def emit(event: str, data: dict[str, Any]) -> None:
@@ -348,8 +352,42 @@ class GDriveSyncRegistry:
         self._lock = threading.Lock()
         self._syncers: dict[str, SyncerState] = {}
         self._progress: dict[str, ManualSyncProgress] = {}
+        self._paused_paths: set[Path] = set()
+        self._manual: dict[str, tuple[Path, threading.Event]] = {}
 
-    def start(self, kb: str, kb_dir: Path, *, wake: bool = False) -> SyncerState:
+    @contextmanager
+    def pause_for_backup(self, kb_dir: Path) -> Iterator[None]:
+        """Park existing pollers and drain manual syncs, including under aliases."""
+        path = kb_dir.resolve()
+        with self._lock:
+            if path in self._paused_paths:
+                raise SyncInProgressError("Google Drive is already paused for backup.")
+            pollers = [s for s in self._syncers.values() if s.kb_dir == path]
+            manuals = [done for current, done in self._manual.values() if current == path]
+            self._paused_paths.add(path)
+            for poller in pollers:
+                poller.paused.set()
+        try:
+            for poller in pollers:
+                with poller.sync_lock:
+                    pass  # Wait for work that passed the pause check.
+            for done in manuals:
+                done.wait()
+            yield
+        finally:
+            with self._lock:
+                self._paused_paths.remove(path)
+                for poller in pollers:
+                    poller.paused.clear()
+
+    def resume_enabled(self, kb: str, kb_dir: Path) -> None:
+        disk = load_state(kb_dir)
+        if disk.enabled and disk.folder_id and disk.auth_mode and has_credentials(kb_dir, disk):
+            self.start(kb, kb_dir, persist_enabled=False)
+
+    def start(
+        self, kb: str, kb_dir: Path, *, wake: bool = False, persist_enabled: bool = True
+    ) -> SyncerState:
         """Start (or refresh) the poller for ``kb``.
 
         Every poll registers a :class:`ManualSyncProgress` so the web UI
@@ -358,8 +396,11 @@ class GDriveSyncRegistry:
         poller poll immediately (e.g. after the folder was changed) instead of
         waiting out the current interval.
         """
-        disk = load_state(kb_dir)
+        kb_dir = kb_dir.resolve()
         with self._lock:
+            if kb_dir in self._paused_paths:
+                raise SyncInProgressError("Google Drive is paused for backup.")
+            disk = load_state(kb_dir)
             existing = self._syncers.get(kb)
             if existing is not None and existing.running.is_set():
                 existing.poll_seconds = float(disk.poll_seconds)
@@ -379,10 +420,11 @@ class GDriveSyncRegistry:
                 daemon=True,
                 name=f"openkb-gdrive-{kb}",
             )
+            if persist_enabled:
+                disk.enabled = True
+                save_state(kb_dir, disk)
             self._syncers[kb] = syncer
-        disk.enabled = True
-        save_state(kb_dir, disk)
-        syncer.worker_thread.start()
+            syncer.worker_thread.start()
         _record_event(syncer, "started", {"kb": kb})
         return syncer
 
@@ -432,6 +474,8 @@ class GDriveSyncRegistry:
         still running. Records a :class:`ManualSyncProgress` snapshot so a
         reloaded UI can rebuild the popup via :meth:`sync_progress`.
         """
+        path = kb_dir.resolve()
+        done = threading.Event()
         syncer = self.get(kb)
         acquired = False
         if syncer is not None:
@@ -442,11 +486,14 @@ class GDriveSyncRegistry:
                 raise SyncInProgressError("A Drive sync is already in progress for this KB.")
         try:
             with self._lock:
+                if path in self._paused_paths:
+                    raise SyncInProgressError("Google Drive is paused for backup.")
                 existing = self._progress.get(kb)
-                if existing is not None and existing.phase == "running":
+                if kb in self._manual or (existing is not None and existing.phase == "running"):
                     raise SyncInProgressError("A Drive sync is already in progress for this KB.")
                 prog = ManualSyncProgress(kb=kb, started_at=time.time())
                 self._progress[kb] = prog
+                self._manual[kb] = (path, done)
 
             def record(event: str, data: dict[str, Any]) -> None:
                 prog.record(event, data)
@@ -473,6 +520,10 @@ class GDriveSyncRegistry:
         finally:
             if acquired and syncer is not None:
                 syncer.sync_lock.release()
+            with self._lock:
+                if self._manual.get(kb) == (path, done):
+                    del self._manual[kb]
+                    done.set()
 
     def cancel_sync(self, kb: str) -> bool:
         """Request cancellation of an in-flight ``sync_now`` for ``kb``.
@@ -536,16 +587,14 @@ class GDriveSyncRegistry:
             if not name or not path_s:
                 continue
             kb_dir = Path(path_s)
-            disk = load_state(kb_dir)
-            if disk.enabled and disk.folder_id and disk.auth_mode:
-                try:
-                    self.start(name, kb_dir)
-                except Exception:
-                    logger.warning(
-                        "Could not resume Google Drive sync for KB %s",
-                        name,
-                        exc_info=True,
-                    )
+            try:
+                self.resume_enabled(name, kb_dir)
+            except Exception:
+                logger.warning(
+                    "Could not resume Google Drive sync for KB %s",
+                    name,
+                    exc_info=True,
+                )
 
 
 def pause_connector(kb: str, kb_dir: Path, registry: GDriveSyncRegistry) -> None:
