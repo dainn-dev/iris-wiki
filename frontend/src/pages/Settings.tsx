@@ -461,12 +461,6 @@ export default function Settings() {
                 <p className="text-[12px] text-muted-foreground anim-fade-up">
                   {t('settings:chatgpt.composerHint')}
                 </p>
-
-                <CustomModelsEditor
-                  value={customModels}
-                  disabled={loading || !config}
-                  onChange={setCustomModels}
-                />
               </>
             )}
 
