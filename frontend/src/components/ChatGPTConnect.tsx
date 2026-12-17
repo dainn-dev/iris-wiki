@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react"
 import { useTranslation } from "react-i18next"
-import { Loader2, MessageCircle } from "lucide-react"
+import { Check, Copy, Loader2, MessageCircle } from "lucide-react"
 import { toast } from "sonner"
 import { ApiError } from "@/api/client"
 import {
@@ -22,8 +22,22 @@ const POLL_MS = 3000
  * examples/configuration/README.md). One shared login per server; the
  * resulting token file is never sent to the browser, only status + the
  * one-time device code.
+ *
+ * `model`/`onPickModel` (Settings' Model field) and `modelPickerDisabled` wire
+ * in a "use this model" dropdown already prefixed `chatgpt/...` — an admin
+ * never has to know the prefix is required, and the dropdown shows whichever
+ * one is currently set so it's clear which model uploads/chat use. Picking an
+ * entry only edits the field; it still needs Save like any other change.
  */
-export default function ChatGPTConnect() {
+export default function ChatGPTConnect({
+  model,
+  onPickModel,
+  modelPickerDisabled = false,
+}: {
+  model?: string
+  onPickModel?: (model: string) => void
+  modelPickerDisabled?: boolean
+}) {
   const { t } = useTranslation(["settings", "common"])
   const [status, setStatus] = useState<ChatGPTStatus | null>(null)
   const [starting, setStarting] = useState(false)
@@ -78,7 +92,12 @@ export default function ChatGPTConnect() {
     try {
       setStatus(await startChatGPTDeviceSignIn())
     } catch (e) {
-      toast.error(errCode(e) === "chatgpt_busy" ? t("settings:chatgpt.busyToast") : errMsg(e))
+      const code = errCode(e)
+      toast.error(
+        code === "chatgpt_busy" ? t("settings:chatgpt.busyToast")
+          : code === "chatgpt_device_disabled" ? t("settings:chatgpt.deviceDisabled")
+          : errMsg(e),
+      )
     } finally {
       setStarting(false)
     }
@@ -94,6 +113,9 @@ export default function ChatGPTConnect() {
   }
 
   const pending = status?.pending
+  const selectedModel = model?.startsWith("chatgpt/") ? model : ""
+  const models = status?.models ?? []
+  const modelOptions = selectedModel && !models.includes(selectedModel) ? [selectedModel, ...models] : models
 
   return (
     <div className="anim-fade-up anim-d1 rounded-2xl border border-[hsl(var(--glass-border))] glass-2 p-5">
@@ -101,6 +123,33 @@ export default function ChatGPTConnect() {
         <MessageCircle className="w-4 h-4 text-accent-brand" />{t("settings:chatgpt.title")}
       </div>
       <p className="mt-0.5 text-[12.5px] text-muted-foreground">{t("settings:chatgpt.desc")}</p>
+
+      <div className="mt-3 rounded-xl border border-[hsl(var(--glass-border))] bg-muted/30 p-4 text-[12.5px]">
+        <h3 className="font-semibold text-foreground">{t("settings:chatgpt.setupHeading")}</h3>
+        <ol className="mt-2 list-decimal space-y-1.5 pl-5 text-muted-foreground">
+          <li>
+            {t("settings:chatgpt.setupOpen")} {" "}
+            <a
+              href="https://chatgpt.com/#settings/Security"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-medium text-foreground underline underline-offset-2"
+            >
+              {t("settings:chatgpt.openSecurity")}
+            </a>
+            {" "}{t("settings:chatgpt.setupPath")}
+          </li>
+          <li>
+            {t("settings:chatgpt.setupEnable")} {" "}
+            <strong className="text-foreground">
+              Enable device code sign-in for Codex, Excel, PowerPoint, and Word
+            </strong>.
+          </li>
+          <li>{t("settings:chatgpt.setupRetry")}</li>
+          <li>{t("settings:chatgpt.setupVerify")}</li>
+        </ol>
+        <p className="mt-2 text-muted-foreground">{t("settings:chatgpt.workspaceHint")}</p>
+      </div>
 
       {loadError && (
         <p className="mt-3 text-[12px] text-red-600 dark:text-red-400">
@@ -131,13 +180,35 @@ export default function ChatGPTConnect() {
         </div>
       )}
 
+      {status?.configured && onPickModel && models.length > 0 && (
+        <div className="mt-3 space-y-1">
+          <label htmlFor="chatgpt-model-pick" className="text-[12px] font-medium text-muted-foreground">
+            {t("settings:chatgpt.useModel")}
+          </label>
+          <select
+            id="chatgpt-model-pick"
+            value={selectedModel}
+            aria-describedby="chatgpt-model-help"
+            disabled={modelPickerDisabled}
+            onChange={(e) => {
+              if (e.target.value) onPickModel(e.target.value)
+            }}
+            className="mt-1 w-full h-9 rounded-md border border-input bg-transparent px-3 text-[13px] font-mono2 outline-none focus-visible:ring-2 focus-visible:ring-ring focus:border-accent-brand disabled:opacity-50"
+          >
+            <option value="" disabled>{t("settings:chatgpt.useModelPlaceholder")}</option>
+            {modelOptions.map((m) => (
+              <option key={m} value={m}>{m}</option>
+            ))}
+          </select>
+          <p id="chatgpt-model-help" className="text-[11.5px] text-muted-foreground">{t("settings:chatgpt.useModelHelp")}</p>
+        </div>
+      )}
+
       {pending && (
         <div className="mt-3 rounded-xl border border-[hsl(var(--glass-border))] bg-muted/30 p-4 space-y-2.5">
           <p className="text-[12.5px] text-foreground">{t("settings:chatgpt.promptIntro")}</p>
           <div className="flex items-center gap-3 flex-wrap">
-            <span className="font-mono2 text-[18px] font-semibold tracking-wider px-3 py-1.5 rounded-lg bg-background border border-[hsl(var(--glass-border))]">
-              {pending.user_code}
-            </span>
+            <DeviceCode code={pending.user_code} />
             <a
               href={pending.verification_url}
               target="_blank"
@@ -161,6 +232,42 @@ export default function ChatGPTConnect() {
           </div>
         </div>
       )}
+    </div>
+  )
+}
+
+function DeviceCode({ code }: { code: string }) {
+  const { t } = useTranslation("settings")
+  const [copied, setCopied] = useState(false)
+
+  useEffect(() => {
+    if (!copied) return
+    const timer = setTimeout(() => setCopied(false), 1500)
+    return () => clearTimeout(timer)
+  }, [copied])
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(code)
+      setCopied(true)
+      toast.success(t("chatgpt.codeCopied"))
+    } catch {
+      toast.error(t("chatgpt.copyFailed"))
+    }
+  }
+
+  return (
+    <div className="inline-flex items-center gap-2 rounded-lg border border-[hsl(var(--glass-border))] bg-background py-1.5 pl-3 pr-1.5">
+      <code className="font-mono2 text-[18px] font-semibold tracking-wider">{code}</code>
+      <button
+        type="button"
+        onClick={() => void copy()}
+        title={t("chatgpt.copyCode")}
+        aria-label={t("chatgpt.copyCode")}
+        className="grid size-8 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        {copied ? <Check aria-hidden="true" className="size-4 text-emerald-500" /> : <Copy aria-hidden="true" className="size-4" />}
+      </button>
     </div>
   )
 }

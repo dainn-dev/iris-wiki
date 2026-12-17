@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Cpu, FolderCog, Cloud, Info, Loader2, Save, KeyRound, Trash2, Archive, UsersRound } from 'lucide-react'
+import { Cpu, FolderCog, Cloud, Info, Loader2, Save, KeyRound, MessageCircle, Trash2, Archive, UsersRound } from 'lucide-react'
 import { toast } from 'sonner'
 import { getGlobalConfig, patchGlobalConfig, type CustomModel, type GlobalConfig, type GlobalConfigPatch } from '@/api/config'
 import { listKbs, type KbSummary } from '@/api/kb'
@@ -13,6 +13,7 @@ import InstallationBackupSection from '@/components/InstallationBackupSection'
 import UsersSection from '@/components/UsersSection'
 import { useAuth, type Permission } from '@/lib/auth-context'
 import { Switch } from '@/components/ui/switch'
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { cn } from '@/lib/utils'
 import { UnLanguageDatalist, UN_LANG_LIST_ID } from '@/components/UnLanguageDatalist'
 import { ModelListDatalist, MODEL_LIST_ID } from '@/components/ModelListDatalist'
@@ -46,8 +47,10 @@ export default function Settings() {
   const [loadError, setLoadError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
 
-  // Editable form state.
-  const [model, setModel] = useState('')
+  // Keep separate drafts; only the selected source can update the server's
+  // single effective model.
+  const [apiKeyModel, setApiKeyModel] = useState('')
+  const [chatgptModel, setChatgptModel] = useState('')
   const [language, setLanguage] = useState('')
   const [threshold, setThreshold] = useState('')
   // Whether agents may return images (text-only for gateways that reject them).
@@ -69,15 +72,29 @@ export default function Settings() {
   // Hand-added models (Settings → Model → "Add model"), written to
   // global.yaml's custom_models. Shared by every KB and the chat picker.
   const [customModels, setCustomModels] = useState<CustomModel[]>([])
+  // Seed the source from the saved model; changing it never overwrites a draft.
+  const [modelSource, setModelSource] = useState<'apikey' | 'chatgpt'>('apikey')
 
   const [saving, setSaving] = useState(false)
   const [kbs, setKbs] = useState<KbSummary[]>([])
   const [connKb, setConnKb] = useState("")
 
-  /** Set the baseline and repopulate the form from a fresh global config. */
-  const applyConfig = useCallback((c: GlobalConfig) => {
+  const { can, role, mode } = useAuth()
+  const canChatGPT = role === 'admin' && mode !== 'open'
+
+  /** A reload resets both drafts; a save only updates the model it sent. */
+  const applyConfig = useCallback((c: GlobalConfig, modelUpdate?: 'load' | 'apikey' | 'chatgpt') => {
     setConfig(c)
-    setModel(c.model)
+    if (modelUpdate === 'load') {
+      const isChatGPT = canChatGPT && c.model.startsWith('chatgpt/')
+      setApiKeyModel(isChatGPT ? '' : c.model)
+      setChatgptModel(isChatGPT ? c.model : '')
+      setModelSource(isChatGPT ? 'chatgpt' : 'apikey')
+    } else if (modelUpdate === 'chatgpt') {
+      setChatgptModel(c.model)
+    } else if (modelUpdate === 'apikey') {
+      setApiKeyModel(c.model)
+    }
     setLanguage(c.language)
     setThreshold(String(c.pageindex_threshold))
     setEntityTypes(c.entity_types)
@@ -87,15 +104,15 @@ export default function Settings() {
     setApiKey('')
     setClearKey(false)
     setCustomModels(c.custom_models ?? [])
-  }, [])
+  }, [canChatGPT])
 
-
-  const { can, role, mode } = useAuth()
   const tabs = subtabs.filter(({ permission }) => !permission || can(permission))
   const tab = tabs.some(({ id }) => id === selectedTab) ? selectedTab : tabs[0]?.id
   const canSettings = can('settings')
   const canConnectors = can('connectors')
-  const canChatGPT = role === 'admin' && mode !== 'open'
+  const useChatGPTModel = canChatGPT && modelSource === 'chatgpt'
+  const model = useChatGPTModel ? chatgptModel : apiKeyModel
+  const setModel = useChatGPTModel ? setChatgptModel : setApiKeyModel
 
   const [restoreRevision, setRestoreRevision] = useState(0)
 
@@ -106,7 +123,7 @@ export default function Settings() {
     setLoading(true)
     setLoadError(null)
     getGlobalConfig()
-      .then((c) => !cancelled && applyConfig(c))
+      .then((c) => !cancelled && applyConfig(c, 'load'))
       .catch((e) => !cancelled && setLoadError(errMsg(e)))
       .finally(() => !cancelled && setLoading(false))
     return () => {
@@ -202,9 +219,12 @@ export default function Settings() {
       toast.info(t('common:noChanges'))
       return
     }
+    // Capture the source at click time so the response can't overwrite the
+    // other draft, even if the user switches sources while saving.
+    const modelUpdate = patch.config?.model !== undefined ? (useChatGPTModel ? 'chatgpt' : 'apikey') : undefined
     setSaving(true)
     try {
-      applyConfig(await patchGlobalConfig(patch))
+      applyConfig(await patchGlobalConfig(patch), modelUpdate)
       if (patch.openai_api_base !== undefined || patch.api_key !== undefined || patch.custom_models !== undefined) {
         invalidateModelCatalog()
       }
@@ -214,7 +234,7 @@ export default function Settings() {
     } finally {
       setSaving(false)
     }
-  }, [buildPatch, applyConfig, t])
+  }, [buildPatch, applyConfig, t, useChatGPTModel])
 
   const hasKey = !!config?.has_api_key
   // Env-pinned root is display-only: it shows the effective OPENKB_KB_ROOT and
@@ -260,142 +280,195 @@ export default function Settings() {
         {/* ---------- 模型 ---------- */}
         {tab === 'model' && (
           <div className="mt-5 space-y-4">
-            <div className="anim-fade-up rounded-2xl border border-[hsl(var(--glass-border))] glass-2 p-5">
-              <div className="flex items-center gap-2 text-[14px] font-semibold text-foreground">
-                <Cpu className="w-4 h-4 text-accent-brand" />{t('settings:modelSection.title')}
-              </div>
-              <p className="mt-0.5 text-[12.5px] text-muted-foreground">
-                {t('settings:modelSection.desc')}
-              </p>
-
-              <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="text-[12px] font-medium text-muted-foreground">{t('common:fields.model')}</label>
-                  <ModelListDatalist draftModels={customModels} />
-                  <input
-                    value={model}
-                    list={MODEL_LIST_ID}
-                    disabled={loading || !config}
-                    onChange={(e) => setModel(e.target.value)}
-                    placeholder="gpt-5.4"
-                    className={inputCls}
-                  />
+            {/* Credential source: a plain API key, or a signed-in ChatGPT
+                subscription (only offered where ChatGPT connect applies —
+                admin, non-"open" mode). Purely a view toggle; it decides which
+                cards render below, never clears the other source's fields. */}
+            {canChatGPT && (
+              <div className="anim-fade-up rounded-2xl border border-[hsl(var(--glass-border))] glass-2 p-5">
+                <div className="flex items-center gap-2 text-[14px] font-semibold text-foreground">
+                  <Cpu className="w-4 h-4 text-accent-brand" />{t('settings:modelSection.sourceTitle')}
                 </div>
-                <div>
-                  <label className="text-[12px] font-medium text-muted-foreground">{t('common:fields.threshold')}</label>
-                  <input
-                    type="number"
-                    min={1}
-                    step={1}
-                    value={threshold}
-                    disabled={loading || !config}
-                    aria-invalid={thresholdInvalid}
-                    onChange={(e) => setThreshold(e.target.value)}
-                    placeholder="20"
-                    className={cn(inputCls, thresholdInvalid && 'border-red-500 focus:border-red-500 focus-visible:ring-red-500/40')}
-                  />
-                  {thresholdInvalid && (
-                    <p className="mt-1.5 text-[11.5px] text-red-600 dark:text-red-400">
-                      {t('settings:modelSection.thresholdInvalid')}
-                    </p>
-                  )}
-                </div>
-              </div>
-
-              <div className="mt-4 flex items-center justify-between gap-4">
-                <div>
-                  <label className="text-[12px] font-medium text-muted-foreground">
-                    {t('common:fields.imagesEnabled')}
+                <p className="mt-0.5 text-[12.5px] text-muted-foreground">{t('settings:modelSection.sourceDesc')}</p>
+                <RadioGroup
+                  value={modelSource}
+                  onValueChange={(v) => setModelSource(v as 'apikey' | 'chatgpt')}
+                  className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-3"
+                >
+                  <label
+                    htmlFor="model-source-apikey"
+                    className={cn(
+                      'flex items-start gap-3 rounded-xl border p-3.5 cursor-pointer transition-colors',
+                      modelSource === 'apikey' ? 'border-accent-brand bg-accent-brand/5' : 'border-[hsl(var(--glass-border))] hover:bg-accent',
+                    )}
+                  >
+                    <RadioGroupItem id="model-source-apikey" value="apikey" className="mt-0.5" />
+                    <span className="min-w-0">
+                      <span className="flex items-center gap-1.5 text-[13px] font-medium text-foreground">
+                        <KeyRound className="w-3.5 h-3.5" />{t('settings:modelSection.sourceApiKey')}
+                      </span>
+                      <span className="block mt-0.5 text-[12px] text-muted-foreground">{t('settings:modelSection.sourceApiKeyDesc')}</span>
+                    </span>
                   </label>
-                  <p className="mt-0.5 text-[12px] text-muted-foreground">
-                    {t('settings:modelSection.imagesEnabledDesc')}
+                  <label
+                    htmlFor="model-source-chatgpt"
+                    className={cn(
+                      'flex items-start gap-3 rounded-xl border p-3.5 cursor-pointer transition-colors',
+                      modelSource === 'chatgpt' ? 'border-accent-brand bg-accent-brand/5' : 'border-[hsl(var(--glass-border))] hover:bg-accent',
+                    )}
+                  >
+                    <RadioGroupItem id="model-source-chatgpt" value="chatgpt" className="mt-0.5" />
+                    <span className="min-w-0">
+                      <span className="flex items-center gap-1.5 text-[13px] font-medium text-foreground">
+                        <MessageCircle className="w-3.5 h-3.5" />{t('settings:modelSection.sourceChatGPT')}
+                      </span>
+                      <span className="block mt-0.5 text-[12px] text-muted-foreground">{t('settings:modelSection.sourceChatGPTDesc')}</span>
+                    </span>
+                  </label>
+                </RadioGroup>
+              </div>
+            )}
+
+            {(!canChatGPT || modelSource === 'apikey') ? (
+              <>
+                <div className="anim-fade-up anim-d1 rounded-2xl border border-[hsl(var(--glass-border))] glass-2 p-5">
+                  <div className="flex items-center gap-2 text-[14px] font-semibold text-foreground">
+                    <Cpu className="w-4 h-4 text-accent-brand" />{t('settings:modelSection.title')}
+                  </div>
+                  <p className="mt-0.5 text-[12.5px] text-muted-foreground">
+                    {t('settings:modelSection.desc')}
                   </p>
-                </div>
-                <Switch
-                  checked={imagesEnabled}
-                  disabled={loading || !config}
-                  onCheckedChange={setImagesEnabled}
-                  aria-label={t('common:fields.imagesEnabled')}
-                />
-              </div>
-            </div>
 
-            <CustomModelsEditor
-              value={customModels}
-              disabled={loading || !config}
-              onChange={setCustomModels}
-            />
-
-            {canChatGPT && <ChatGPTConnect />}
-
-            {/* 全局默认凭证（写入 ~/.config/openkb/.env） */}
-            <div className="anim-fade-up anim-d1 rounded-2xl border border-[hsl(var(--glass-border))] glass-2 p-5">
-              <div className="flex items-center gap-2 text-[14px] font-semibold text-foreground">
-                <KeyRound className="w-4 h-4 text-accent-brand" />{t('settings:credSection.title')}
-              </div>
-              <p className="mt-0.5 text-[12.5px] text-muted-foreground">
-                {t('settings:credSection.desc')}
-              </p>
-
-              <div className="mt-4 space-y-4">
-                <div>
-                  <label htmlFor="llm-api-key" className="text-[12px] font-medium text-muted-foreground flex items-center gap-1">
-                    <KeyRound className="w-3 h-3" />LLM_API_KEY
-                  </label>
-                  <input
-                    id="llm-api-key"
-                    type="password"
-                    value={apiKey}
-                    autoComplete="new-password"
-                    disabled={loading || !config}
-                    onChange={(e) => {
-                      setApiKey(e.target.value)
-                      if (e.target.value !== '') setClearKey(false)
-                    }}
-                    placeholder={hasKey ? t('kbSettings:keyPlaceholderSet') : t('kbSettings:keyPlaceholderUnset')}
-                    className={inputCls}
-                  />
-                  <div className="mt-1.5 flex items-center gap-2 text-[11.5px] text-muted-foreground">
-                    <span className={cn('inline-block w-1.5 h-1.5 rounded-full', hasKey && !clearKey ? 'bg-emerald-500' : 'bg-muted-foreground/40')} />
-                    {clearKey
-                      ? t('settings:credSection.clearPending')
-                      : hasKey
-                        ? t('kbSettings:keyHintSet')
-                        : t('kbSettings:keyHintUnset')}
-                    {hasKey && !clearKey && apiKey === '' && (
-                      <button
-                        type="button"
-                        onClick={() => setClearKey(true)}
+                  <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label htmlFor="global-model" className="text-[12px] font-medium text-muted-foreground">{t('common:fields.model')}</label>
+                      <ModelListDatalist draftModels={customModels} />
+                      <input
+                        id="global-model"
+                        value={model}
+                        list={MODEL_LIST_ID}
                         disabled={loading || !config}
-                        className="ml-auto inline-flex items-center gap-1 h-7 px-2.5 rounded-lg border border-[hsl(var(--glass-border))] text-[12px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors disabled:opacity-60"
-                      >
-                        <Trash2 className="w-3 h-3" />{t('kbSettings:clear')}
-                      </button>
-                    )}
-                    {clearKey && (
-                      <button
-                        type="button"
-                        onClick={() => setClearKey(false)}
-                        className="ml-auto inline-flex items-center h-7 px-2.5 rounded-lg border border-[hsl(var(--glass-border))] text-[12px] font-medium text-muted-foreground hover:bg-accent transition-colors"
-                      >
-                        {t('settings:credSection.undoClear')}
-                      </button>
-                    )}
+                        onChange={(e) => setModel(e.target.value)}
+                        placeholder="gpt-5.4"
+                        className={inputCls}
+                      />
+                    </div>
+                    <ThresholdField value={threshold} onChange={setThreshold} disabled={loading || !config} invalid={thresholdInvalid} />
+                  </div>
+
+                  <ImagesEnabledRow checked={imagesEnabled} onCheckedChange={setImagesEnabled} disabled={loading || !config} />
+                </div>
+
+                <CustomModelsEditor
+                  value={customModels}
+                  disabled={loading || !config}
+                  onChange={setCustomModels}
+                />
+
+                {/* 全局默认凭证（写入 ~/.config/openkb/.env） */}
+                <div className="anim-fade-up anim-d1 rounded-2xl border border-[hsl(var(--glass-border))] glass-2 p-5">
+                  <div className="flex items-center gap-2 text-[14px] font-semibold text-foreground">
+                    <KeyRound className="w-4 h-4 text-accent-brand" />{t('settings:credSection.title')}
+                  </div>
+                  <p className="mt-0.5 text-[12.5px] text-muted-foreground">
+                    {t('settings:credSection.desc')}
+                  </p>
+
+                  <div className="mt-4 space-y-4">
+                    <div>
+                      <label htmlFor="llm-api-key" className="text-[12px] font-medium text-muted-foreground flex items-center gap-1">
+                        <KeyRound className="w-3 h-3" />LLM_API_KEY
+                      </label>
+                      <input
+                        id="llm-api-key"
+                        type="password"
+                        value={apiKey}
+                        autoComplete="new-password"
+                        disabled={loading || !config}
+                        onChange={(e) => {
+                          setApiKey(e.target.value)
+                          if (e.target.value !== '') setClearKey(false)
+                        }}
+                        placeholder={hasKey ? t('kbSettings:keyPlaceholderSet') : t('kbSettings:keyPlaceholderUnset')}
+                        className={inputCls}
+                      />
+                      <div className="mt-1.5 flex items-center gap-2 text-[11.5px] text-muted-foreground">
+                        <span className={cn('inline-block w-1.5 h-1.5 rounded-full', hasKey && !clearKey ? 'bg-emerald-500' : 'bg-muted-foreground/40')} />
+                        {clearKey
+                          ? t('settings:credSection.clearPending')
+                          : hasKey
+                            ? t('kbSettings:keyHintSet')
+                            : t('kbSettings:keyHintUnset')}
+                        {hasKey && !clearKey && apiKey === '' && (
+                          <button
+                            type="button"
+                            onClick={() => setClearKey(true)}
+                            disabled={loading || !config}
+                            className="ml-auto inline-flex items-center gap-1 h-7 px-2.5 rounded-lg border border-[hsl(var(--glass-border))] text-[12px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors disabled:opacity-60"
+                          >
+                            <Trash2 className="w-3 h-3" />{t('kbSettings:clear')}
+                          </button>
+                        )}
+                        {clearKey && (
+                          <button
+                            type="button"
+                            onClick={() => setClearKey(false)}
+                            className="ml-auto inline-flex items-center h-7 px-2.5 rounded-lg border border-[hsl(var(--glass-border))] text-[12px] font-medium text-muted-foreground hover:bg-accent transition-colors"
+                          >
+                            {t('settings:credSection.undoClear')}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div>
+                      <label htmlFor="llm-base-url" className="text-[12px] font-medium text-muted-foreground">LLM_BASE_URL</label>
+                      <input
+                        id="llm-base-url"
+                        value={apiBase}
+                        disabled={loading || !config}
+                        onChange={(e) => setApiBase(e.target.value)}
+                        placeholder={t('kbSettings:basePlaceholder')}
+                        className={inputCls}
+                      />
+                    </div>
                   </div>
                 </div>
-                <div>
-                  <label htmlFor="llm-base-url" className="text-[12px] font-medium text-muted-foreground">LLM_BASE_URL</label>
-                  <input
-                    id="llm-base-url"
-                    value={apiBase}
-                    disabled={loading || !config}
-                    onChange={(e) => setApiBase(e.target.value)}
-                    placeholder={t('kbSettings:basePlaceholder')}
-                    className={inputCls}
-                  />
+              </>
+            ) : (
+              <>
+                {/* Threshold & images apply regardless of model source, but the
+                    Model text field moves into ChatGPTConnect's own picker below
+                    so there is exactly one place to set it in this mode. */}
+                <div className="anim-fade-up anim-d1 rounded-2xl border border-[hsl(var(--glass-border))] glass-2 p-5">
+                  <div className="flex items-center gap-2 text-[14px] font-semibold text-foreground">
+                    <Cpu className="w-4 h-4 text-accent-brand" />{t('settings:modelSection.indexingTitle')}
+                  </div>
+                  <p className="mt-0.5 text-[12.5px] text-muted-foreground">
+                    {t('settings:modelSection.indexingDesc')}
+                  </p>
+                  <div className="mt-4 max-w-[260px]">
+                    <ThresholdField value={threshold} onChange={setThreshold} disabled={loading || !config} invalid={thresholdInvalid} />
+                  </div>
+                  <ImagesEnabledRow checked={imagesEnabled} onCheckedChange={setImagesEnabled} disabled={loading || !config} />
                 </div>
-              </div>
-            </div>
+
+                <ChatGPTConnect
+                  model={model}
+                  onPickModel={setModel}
+                  modelPickerDisabled={loading || !config || saving}
+                />
+
+                <p className="text-[12px] text-muted-foreground anim-fade-up">
+                  {t('settings:chatgpt.composerHint')}
+                </p>
+
+                <CustomModelsEditor
+                  value={customModels}
+                  disabled={loading || !config}
+                  onChange={setCustomModels}
+                />
+              </>
+            )}
 
             <SaveBar dirty={dirty} saving={saving} onSave={save} disabled={loading || !config} />
           </div>
@@ -494,6 +567,70 @@ export default function Settings() {
         {tab === 'users' && <UsersSection />}
         {tab === 'about' && <AboutTab />}
       </div>
+    </div>
+  )
+}
+
+/** Shared by both model-source branches so the threshold input and its
+ *  validation message aren't duplicated. */
+function ThresholdField({
+  value, onChange, disabled, invalid,
+}: {
+  value: string
+  onChange: (v: string) => void
+  disabled: boolean
+  invalid: boolean
+}) {
+  const { t } = useTranslation('settings')
+  return (
+    <div>
+      <label className="text-[12px] font-medium text-muted-foreground">{t('common:fields.threshold')}</label>
+      <input
+        type="number"
+        min={1}
+        step={1}
+        value={value}
+        disabled={disabled}
+        aria-invalid={invalid}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder="20"
+        className={cn(inputCls, invalid && 'border-red-500 focus:border-red-500 focus-visible:ring-red-500/40')}
+      />
+      {invalid && (
+        <p className="mt-1.5 text-[11.5px] text-red-600 dark:text-red-400">
+          {t('settings:modelSection.thresholdInvalid')}
+        </p>
+      )}
+    </div>
+  )
+}
+
+/** Shared by both model-source branches (image output is an indexing/chat
+ *  behavior independent of which credential drives the model). */
+function ImagesEnabledRow({
+  checked, onCheckedChange, disabled,
+}: {
+  checked: boolean
+  onCheckedChange: (v: boolean) => void
+  disabled: boolean
+}) {
+  const { t } = useTranslation('settings')
+  return (
+    <div className="mt-4 flex items-center justify-between gap-4">
+      <div>
+        <label className="text-[12px] font-medium text-muted-foreground">
+          {t('common:fields.imagesEnabled')}
+        </label>
+        <p className="mt-0.5 text-[12px] text-muted-foreground">
+          {t('settings:modelSection.imagesEnabledDesc')}
+        </p>
+      </div>
+      <Switch
+        checked={checked}
+        disabled={disabled}
+        onCheckedChange={onCheckedChange}
+        aria-label={t('common:fields.imagesEnabled')}
+      />
     </div>
   )
 }

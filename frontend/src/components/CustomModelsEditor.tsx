@@ -1,8 +1,11 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Plus, Trash2 } from 'lucide-react'
-import type { CustomModel } from '@/api/config'
+import { Loader2, PlugZap, Plus, Trash2 } from 'lucide-react'
+import { toast } from 'sonner'
+import { testModelConnection, type CustomModel } from '@/api/config'
 import { Button } from '@/components/ui/button'
+
+const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 export default function CustomModelsEditor({ value, onChange, disabled }: {
   value: CustomModel[]
@@ -13,6 +16,8 @@ export default function CustomModelsEditor({ value, onChange, disabled }: {
   const [adding, setAdding] = useState(false)
   const [name, setName] = useState('')
   const [requested, setRequested] = useState('')
+  // Which requested_model is mid-test, so only that row's button spins.
+  const [testing, setTesting] = useState<string | null>(null)
   const duplicate = value.some((m) => m.requested_model === requested.trim())
   const reset = () => {
     setName('')
@@ -20,6 +25,20 @@ export default function CustomModelsEditor({ value, onChange, disabled }: {
     setAdding(false)
   }
   const inputClass = 'mt-1 block w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm'
+
+  // Tests the SAVED global credentials, never this row's unsaved edits — the
+  // id itself is whatever is already in `value`, so no draft state to pass in.
+  const testConnection = async (m: CustomModel) => {
+    setTesting(m.requested_model)
+    try {
+      await testModelConnection(m.requested_model)
+      toast.success(t('settings:customModels.testSuccess', { name: m.display_name }))
+    } catch (e) {
+      toast.error(t('settings:customModels.testFailed', { name: m.display_name, error: errMsg(e) }))
+    } finally {
+      setTesting(null)
+    }
+  }
 
   return (
     <section className="space-y-3 rounded-2xl border border-[hsl(var(--glass-border))] glass-2 p-5">
@@ -40,11 +59,22 @@ export default function CustomModelsEditor({ value, onChange, disabled }: {
                 <p className="text-sm font-medium">{m.display_name}</p>
                 <p className="font-mono2 text-xs text-muted-foreground">{m.requested_model}</p>
               </div>
-              <Button type="button" variant="ghost" size="icon" disabled={disabled}
-                aria-label={t('settings:customModels.remove', { name: m.display_name })}
-                onClick={() => onChange(value.filter((entry) => entry.requested_model !== m.requested_model))}>
-                <Trash2 className="size-4" />
-              </Button>
+              <div className="flex shrink-0 items-center gap-1">
+                <Button type="button" variant="ghost" size="icon" disabled={disabled || testing !== null}
+                  title={t('settings:customModels.testHelp')}
+                  aria-label={t('settings:customModels.testConnection', { name: m.display_name })}
+                  aria-busy={testing === m.requested_model}
+                  onClick={() => void testConnection(m)}>
+                  {testing === m.requested_model
+                    ? <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+                    : <PlugZap className="size-4" aria-hidden="true" />}
+                </Button>
+                <Button type="button" variant="ghost" size="icon" disabled={disabled}
+                  aria-label={t('settings:customModels.remove', { name: m.display_name })}
+                  onClick={() => onChange(value.filter((entry) => entry.requested_model !== m.requested_model))}>
+                  <Trash2 className="size-4" />
+                </Button>
+              </div>
             </li>
           ))}
         </ul>

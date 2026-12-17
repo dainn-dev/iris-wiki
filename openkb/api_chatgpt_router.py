@@ -13,6 +13,7 @@ from typing import Annotated, Any
 from uuid import UUID, uuid4
 
 import httpx
+import litellm
 from fastapi import APIRouter, Depends, Request, Response
 from litellm.llms.chatgpt.authenticator import (
     DEVICE_CODE_POLL_SLEEP_SECONDS,
@@ -47,6 +48,11 @@ class ConnectionStatus(BaseModel):
     configured: bool
     pending: DevicePrompt | None = None
     busy: bool = False
+    # Model ids usable once connected — each needs the `chatgpt/` prefix, or
+    # LiteLLM treats it as plain OpenAI and demands an API key. Sourced from
+    # LiteLLM's own provider map (no network call); not an entitlement check,
+    # so the connected account may not have access to every model listed.
+    models: list[str] = []
 
 
 @dataclass
@@ -88,6 +94,7 @@ class ChatGPTConnection:
             ),
             pending=active.prompt if active and active.owner == owner else None,
             busy=bool(active and active.owner != owner),
+            models=sorted(litellm.models_by_provider.get("chatgpt", [])),
         )
 
     async def start(self, owner: str) -> ConnectionStatus:

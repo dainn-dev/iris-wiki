@@ -121,7 +121,11 @@ def test_device_flow_lifecycle_saves_tokens_and_masks_them(env, monkeypatch):
     initial = client.get(f"{BASE}/status", headers=headers)
     assert initial.status_code == 200
     assert initial.headers.get("cache-control") == "no-store"
-    assert initial.json() == {"configured": False, "pending": None, "busy": False}
+    initial_data = initial.json()
+    assert initial_data["models"]  # LiteLLM's static chatgpt/* catalog
+    assert all(m.startswith("chatgpt/") for m in initial_data["models"])
+    del initial_data["models"]
+    assert initial_data == {"configured": False, "pending": None, "busy": False}
 
     started = client.post(f"{BASE}/device", headers=headers)
     assert started.status_code == 200
@@ -141,7 +145,9 @@ def test_device_flow_lifecycle_saves_tokens_and_masks_them(env, monkeypatch):
     now["t"] += 20
     done = client.post(f"{BASE}/device/{attempt_id}/poll", headers=headers)
     assert done.status_code == 200
-    assert done.json() == {"configured": True, "pending": None, "busy": False}
+    done_data = done.json()
+    del done_data["models"]
+    assert done_data == {"configured": True, "pending": None, "busy": False}
     assert "acc-secret-tok" not in done.text
     assert "ref-secret-tok" not in done.text
     assert "id-secret-tok" not in done.text
@@ -171,7 +177,9 @@ def test_second_admin_sees_busy_and_cannot_poll_or_cancel(env, monkeypatch):
 
     status2 = client.get(f"{BASE}/status", headers=admin2)
     assert status2.status_code == 200
-    assert status2.json() == {"configured": False, "pending": None, "busy": True}
+    status2_data = status2.json()
+    del status2_data["models"]
+    assert status2_data == {"configured": False, "pending": None, "busy": True}
 
     assert client.post(f"{BASE}/device", headers=admin2).status_code == 409
     assert client.post(f"{BASE}/device/{attempt_id}/poll", headers=admin2).status_code == 410

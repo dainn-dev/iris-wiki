@@ -83,3 +83,10 @@ export function getModelList(kb?: string): Promise<ModelList> {
 export function patchGlobalConfig(patch: GlobalConfigPatch): Promise<GlobalConfig> {
   return apiFetch<GlobalConfig>("/api/v1/config", { method: "PATCH", body: patch })
 }
+
+/** Send one minimal, real completion with the saved global credentials to
+ *  confirm a model id actually works. Settings-only (makes a billable
+ *  upstream call); throws `ApiError` with a sanitized message on failure. */
+export function testModelConnection(model: string): Promise<void> {
+  return apiFetch<void>("/api/v1/config/models/test", { method: "POST", body: { model } })
+}

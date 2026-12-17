@@ -12,6 +12,8 @@ export interface ChatGPTDevicePrompt {
 export interface ChatGPTStatus {
   /** Whether the server's shared ChatGPT subscription login is saved. */
   configured: boolean
+  /** Suggestions from LiteLLM, not a list of account entitlements. */
+  models?: string[]
   /** Present only for the admin who started this attempt; others poll `busy`. */
   pending: ChatGPTDevicePrompt | null
   /** True when a DIFFERENT admin has an attempt in flight. */
