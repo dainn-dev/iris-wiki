@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
 import time
 from collections import OrderedDict
 from pathlib import Path
@@ -15,6 +16,7 @@ from uuid import uuid4
 from fastapi import HTTPException, UploadFile, status
 from starlette.concurrency import run_in_threadpool
 
+from openkb import audit
 from openkb.api_models import (
     AddCounts,
     AddFileItem,
@@ -24,6 +26,7 @@ from openkb.api_models import (
 )
 from openkb.cli import SUPPORTED_EXTENSIONS, _add_for_api
 from openkb.config import LlmCredentialBundle, resolve_credential_bundle
+from openkb.converter import artifact_name_key
 
 logger = logging.getLogger(__name__)
 
@@ -45,8 +48,8 @@ def _safe_upload_name(filename: str | None) -> str:
     return name
 
 
-def _reserve_upload_path(raw_dir: Path, upload: UploadFile) -> tuple[Path, str]:
-    """Validate the file type, then reserve a path without overwriting raw files."""
+def _reserve_upload_path(raw_dir: Path, upload: UploadFile, reserved: set[str]) -> tuple[Path, str]:
+    """Plan a live raw path without writing anything there before commit."""
     original_name = _safe_upload_name(upload.filename)
     suffix = Path(original_name).suffix.lower()
     if suffix not in SUPPORTED_EXTENSIONS:
@@ -60,14 +63,11 @@ def _reserve_upload_path(raw_dir: Path, upload: UploadFile) -> tuple[Path, str]:
     saved_path = raw_dir / original_name
     stem, original_suffix = saved_path.stem, saved_path.suffix
     counter = 1
-    while True:
-        try:
-            saved_path.touch(exist_ok=False)
-        except FileExistsError:
-            saved_path = raw_dir / f"{stem}-{counter}{original_suffix}"
-            counter += 1
-        else:
-            return saved_path, original_name
+    while artifact_name_key(saved_path.name) in reserved:
+        saved_path = raw_dir / f"{stem}-{counter}{original_suffix}"
+        counter += 1
+    reserved.add(artifact_name_key(saved_path.name))
+    return saved_path, original_name
 
 
 async def _write_upload(
@@ -75,7 +75,7 @@ async def _write_upload(
     upload: UploadFile,
     request_bytes_so_far: int,
 ) -> int:
-    """Copy a request-owned upload into its reserved raw path, enforcing limits."""
+    """Copy a request-owned upload into private staging, enforcing byte limits."""
     try:
         file_bytes = 0
         with saved_path.open("wb") as handle:
@@ -108,17 +108,51 @@ async def _write_upload(
 
 
 async def _add_saved_file(
-    kb_dir: Path, saved_path: Path, original_name: str, *, bundle: LlmCredentialBundle, stop: Event
+    kb_dir: Path,
+    staged_path: Path,
+    original_name: str,
+    *,
+    bundle: LlmCredentialBundle,
+    stop: Event,
+    upload_path: Path,
+    uploaded_by: str = "api-token",
+    restrict_owner: str | None = None,
+    kb: str = "",
+    client_ip: str | None = None,
 ) -> AddFileItem:
-    result = await run_in_threadpool(
-        _add_for_api, saved_path, kb_dir, bundle=bundle, _batch_stop=stop
-    )
-    item = AddFileItem(**result.__dict__)
-    item.original_name = original_name
-    if item.status == "skipped":
-        saved_path.unlink(missing_ok=True)
-        item.saved_path = None
-    return item
+    def _execute() -> AddFileItem:
+        result = _add_for_api(
+            staged_path,
+            kb_dir,
+            bundle=bundle,
+            _batch_stop=stop,
+            upload_path=upload_path,
+            uploaded_by=uploaded_by,
+            restrict_owner=restrict_owner,
+        )
+        audit_outcome = (
+            "denied"
+            if getattr(result, "denied", False)
+            else "failed"
+            if result.status == "failed"
+            else "ok"
+        )
+        audit.record(
+            "doc.add",
+            actor=uploaded_by,
+            target=original_name,
+            kb=kb,
+            ip=client_ip,
+            outcome=audit_outcome,
+        )
+        return AddFileItem(
+            original_name=original_name,
+            saved_path=result.saved_path,
+            status=result.status,
+            message=result.message,
+        )
+
+    return await run_in_threadpool(_execute)
 
 
 # Retain the latest terminal snapshot per KB for reopening the progress dialog.
@@ -208,7 +242,15 @@ class UploadRegistry:
         self._finished.pop(kb_dir, None)
 
     async def accept(
-        self, kb: str, kb_dir: Path, files: list[UploadFile], *, stream: bool
+        self,
+        kb: str,
+        kb_dir: Path,
+        files: list[UploadFile],
+        *,
+        stream: bool,
+        uploaded_by: str,
+        restrict_owner: str | None,
+        client_ip: str | None,
     ) -> UploadJob:
         if kb_dir in self._blocked:
             raise HTTPException(
@@ -220,27 +262,42 @@ class UploadRegistry:
         if not files:
             raise HTTPException(status_code=400, detail="No files uploaded.")
 
-        # Claim before touching raw/ and release on all pre-acceptance failures.
-        # No request-owned UploadFile reaches the detached worker.
+        # No request-owned UploadFile reaches the detached worker. Keep bytes
+        # out of raw/ so a watcher cannot ingest them before the uploader does.
         self._staging[kb_dir] = asyncio.Event()
-        saved: list[tuple[Path, str]] = []
+        staging = kb_dir / ".openkb" / "staging" / f"upload-{uuid4().hex}"
         try:
             bundle = resolve_credential_bundle(kb_dir)
             raw_dir = kb_dir / "raw"
-            raw_dir.mkdir(parents=True, exist_ok=True)
-            for upload in files:
-                saved.append(_reserve_upload_path(raw_dir, upload))
+            reserved = (
+                {artifact_name_key(path.name) for path in raw_dir.iterdir()}
+                if raw_dir.is_dir()
+                else set()
+            )
+            saved = [_reserve_upload_path(raw_dir, upload, reserved) for upload in files]
+            staging.mkdir(parents=True, mode=0o700)
             request_bytes = 0
             for (path, _), upload in zip(saved, files):
-                request_bytes += await _write_upload(path, upload, request_bytes)
+                request_bytes += await _write_upload(staging / path.name, upload, request_bytes)
             job = UploadJob([name for _, name in saved], stream=stream)
-            job.task = asyncio.create_task(self._run(job, kb, kb_dir, saved, bundle))
+            job.task = asyncio.create_task(
+                self._run(
+                    job,
+                    kb,
+                    kb_dir,
+                    staging,
+                    saved,
+                    bundle,
+                    uploaded_by=uploaded_by,
+                    restrict_owner=restrict_owner,
+                    client_ip=client_ip,
+                )
+            )
             self._running[kb_dir] = job
             self._finished.pop(kb_dir, None)
             return job
         except BaseException:
-            for path, _ in saved:
-                path.unlink(missing_ok=True)
+            shutil.rmtree(staging, ignore_errors=True)
             raise
         finally:
             self._staging.pop(kb_dir).set()
@@ -250,8 +307,13 @@ class UploadRegistry:
         job: UploadJob,
         kb: str,
         kb_dir: Path,
+        staging: Path,
         saved: list[tuple[Path, str]],
         bundle: LlmCredentialBundle,
+        *,
+        uploaded_by: str,
+        restrict_owner: str | None,
+        client_ip: str | None,
     ) -> AddResponse | Exception:
         progress = job.progress
         job.emit(
@@ -261,17 +323,31 @@ class UploadRegistry:
         # staging nor the number of processing rows exceeds the batch limit.
         slots = asyncio.Semaphore(MAX_CONCURRENT_COMPILES)
         stop = Event()
+        completed: set[int] = set()
 
-        async def process(index: int, path: Path, name: str) -> AddFileItem | None:
+        async def process(index: int, upload_path: Path, name: str) -> AddFileItem | None:
             async with slots:
                 if stop.is_set():
                     return None
-                payload = {"original_name": name, "saved_path": str(path)}
+                payload = {"original_name": name, "saved_path": str(upload_path)}
                 job.emit("uploaded", payload)
                 progress.files[index].status = "processing"
                 job.emit("file_start", {**payload, "index": index})
+                staged_path = staging / upload_path.name
                 try:
-                    item = await _add_saved_file(kb_dir, path, name, bundle=bundle, stop=stop)
+                    item = await _add_saved_file(
+                        kb_dir,
+                        staged_path,
+                        name,
+                        bundle=bundle,
+                        stop=stop,
+                        upload_path=upload_path,
+                        uploaded_by=uploaded_by,
+                        restrict_owner=restrict_owner,
+                        kb=kb,
+                        client_ip=client_ip,
+                    )
+                    completed.add(index)
                     progress.files[index] = AddProgressFile.model_validate(
                         {
                             "index": index,
@@ -283,6 +359,8 @@ class UploadRegistry:
                 except Exception:
                     stop.set()
                     raise
+                finally:
+                    staged_path.unlink(missing_ok=True)
                 job.emit("file_done", {**item.model_dump(), "index": index})
                 return item
 
@@ -314,11 +392,22 @@ class UploadRegistry:
                 if file.status in ("pending", "processing"):
                     file.status = "failed"
                     file.message = progress.error
+                    if file.index not in completed:
+                        await run_in_threadpool(
+                            audit.record,
+                            "doc.add",
+                            actor=uploaded_by,
+                            target=file.name,
+                            kb=kb,
+                            ip=client_ip,
+                            outcome="failed",
+                        )
             progress.result = job.counts()
             message = exc.detail if isinstance(exc, HTTPException) else f"Add failed: {exc}"
             job.emit("error", {"message": message})
             return exc
         finally:
+            shutil.rmtree(staging, ignore_errors=True)
             progress.finished_at = time.time()
             self._finished[kb_dir] = (time.monotonic(), progress)
             del self._running[kb_dir]

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 import string
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -121,9 +122,12 @@ class ChatSession:
     # CLI-recorded turns): the frontend falls back to the flat text for those.
     assistant_traces: list[list[dict[str, Any]]]
     path: Path
+    owner: str | None = None
 
     @classmethod
-    def new(cls, kb_dir: Path, model: str, language: str) -> "ChatSession":
+    def new(
+        cls, kb_dir: Path, model: str, language: str, *, owner: str | None = None
+    ) -> "ChatSession":
         now = _utcnow_iso()
         sid = _gen_id()
         return cls(
@@ -139,6 +143,7 @@ class ChatSession:
             assistant_texts=[],
             assistant_traces=[],
             path=chats_dir(kb_dir) / f"{sid}.json",
+            owner=owner,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -154,6 +159,7 @@ class ChatSession:
             "user_turns": self.user_turns,
             "assistant_texts": self.assistant_texts,
             "assistant_traces": self.assistant_traces,
+            "owner": self.owner,
         }
 
     def save(self) -> None:
@@ -190,8 +196,18 @@ class ChatSession:
         self.save()
 
 
+def _session_path(kb_dir: Path, session_id: str) -> Path:
+    if re.fullmatch(r"[A-Za-z0-9_-]+", session_id) is None:
+        raise ValueError("Invalid chat session ID.")
+    root = chats_dir(kb_dir).resolve()
+    path = root / f"{session_id}.json"
+    if path.is_symlink():
+        raise ValueError("Invalid chat session path.")
+    return path
+
+
 def load_session(kb_dir: Path, session_id: str) -> ChatSession:
-    path = chats_dir(kb_dir) / f"{session_id}.json"
+    path = _session_path(kb_dir, session_id)
     data = json.loads(path.read_text(encoding="utf-8"))
     return ChatSession(
         id=data["id"],
@@ -206,6 +222,7 @@ def load_session(kb_dir: Path, session_id: str) -> ChatSession:
         assistant_texts=data.get("assistant_texts", []),
         assistant_traces=data.get("assistant_traces", []),
         path=path,
+        owner=data.get("owner"),
     )
 
 
@@ -261,7 +278,7 @@ def resolve_session_id(kb_dir: Path, query: str) -> str | None:
 
 
 def delete_session(kb_dir: Path, session_id: str) -> bool:
-    path = chats_dir(kb_dir) / f"{session_id}.json"
+    path = _session_path(kb_dir, session_id)
     if path.exists():
         path.unlink()
         return True

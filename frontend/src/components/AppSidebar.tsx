@@ -3,6 +3,7 @@ import { NavLink, useNavigate } from "react-router"
 import { useTranslation } from "react-i18next"
 import { MessageSquare, Library, Settings2, Plus } from "lucide-react"
 import { listKbs, type KbSummary } from "@/api/kb"
+import { useAuth } from "@/lib/auth-context"
 import { cn } from "@/lib/utils"
 import CreateKbDialog from "@/components/CreateKbDialog"
 
@@ -49,12 +50,15 @@ function NavItem({
 export default function AppSidebar() {
   const navigate = useNavigate()
   const { t } = useTranslation("common")
+  const { can } = useAuth()
+  const canReadKb = can("kb.read")
   const [kbs, setKbs] = useState<KbSummary[]>([])
 
   // Fetch on mount, and re-fetch whenever a KB is created elsewhere (the
   // `openkb:reload-kbs` window event dispatched by CreateKbDialog) so a new KB
   // shows up without a full reload.
   useEffect(() => {
+    if (!canReadKb) return
     let cancelled = false
     const load = () => {
       listKbs()
@@ -71,7 +75,7 @@ export default function AppSidebar() {
       cancelled = true
       window.removeEventListener('openkb:reload-kbs', load)
     }
-  }, [])
+  }, [canReadKb])
 
   return (
     <aside className="glass m-2 mr-0 w-[236px] shrink-0 flex flex-col rounded-apple-lg px-3 pb-3 pt-2">
@@ -85,26 +89,28 @@ export default function AppSidebar() {
 
       {/* 主导航（不含设置，设置已下沉到底部） */}
       <nav className="space-y-0.5">
-        <NavItem to="/" end icon={<MessageSquare className="w-4 h-4" />} label={t("nav.home")} />
-        <NavItem to="/kb" icon={<Library className="w-4 h-4" />} label={t("nav.kbs")} />
+        {can("chat") && <NavItem to="/" end icon={<MessageSquare className="w-4 h-4" />} label={t("nav.home")} />}
+        {canReadKb && <NavItem to="/kb" icon={<Library className="w-4 h-4" />} label={t("nav.kbs")} />}
       </nav>
 
       {/* 知识库列表 */}
-      <div className="mt-5 px-3 flex items-center justify-between">
+      {(canReadKb || can("kb.create")) && <div className="mt-5 px-3 flex items-center justify-between">
         <span className="text-[12px] font-semibold text-muted-foreground tracking-wide">
           {t("nav.kbs")}
         </span>
-        <CreateKbDialog>
-          <button
-            className="text-muted-foreground hover:text-foreground transition-colors"
-            title={t("actions.newKb")}
-          >
-            <Plus className="w-3.5 h-3.5" />
-          </button>
-        </CreateKbDialog>
-      </div>
+        {can("kb.create") && (
+          <CreateKbDialog>
+            <button
+              className="text-muted-foreground hover:text-foreground transition-colors"
+              title={t("actions.newKb")}
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+          </CreateKbDialog>
+        )}
+      </div>}
       <div className="mt-1 space-y-0.5 overflow-y-auto">
-        {kbs.map((kb, i) => (
+        {canReadKb && kbs.map((kb, i) => (
           <button
             key={kb.name}
             onClick={() => navigate(`/kb/${encodeURIComponent(kb.name)}`)}

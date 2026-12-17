@@ -65,6 +65,7 @@ class RestoreUploadKbItem(BaseModel):
 class RestoreUploadGlobalInfo(BaseModel):
     settings_keys: list[str]
     has_env: bool
+    has_users: bool
     skills: list[str]
 
 
@@ -107,6 +108,7 @@ class RestoreSkippedItem(BaseModel):
 
 
 class RestoreGlobalChanges(BaseModel):
+    users_applied: bool
     settings_applied: list[str]
     settings_kept: list[str]
     env_keys_applied: list[str]

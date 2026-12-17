@@ -11,10 +11,12 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
-from openkb.api_helpers import _is_kb_dir, require_bearer_token
+from openkb.api_helpers import _is_kb_dir
 from openkb.api_models import KbDeleteRequest, KbDeleteResponse
+from openkb.auth import Principal
 from openkb.config import registered_kbs, resolve_kb_alias
 from openkb.kb_admin import delete_kb
+from openkb.permissions import require_permission
 
 kbs_router = APIRouter()
 
@@ -23,7 +25,7 @@ kbs_router = APIRouter()
 async def delete_kb_endpoint(
     request: KbDeleteRequest,
     raw_request: Request,
-    _: None = Depends(require_bearer_token),
+    _: Principal = Depends(require_permission("kb.delete")),
 ) -> KbDeleteResponse:
     # Type-the-name confirmation, re-checked server-side: this physically
     # removes the whole KB directory (raw docs + wiki) and is irreversible, so

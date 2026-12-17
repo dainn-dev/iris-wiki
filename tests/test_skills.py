@@ -23,13 +23,12 @@ from openkb.agent.skills import (
 
 @pytest.fixture(autouse=True)
 def _isolate_home(monkeypatch, tmp_path):
-    """Point ``$HOME`` at the test's tmp_path so the scanner's default
-    ``~/.openkb/skills`` and ``~/.claude/skills`` roots resolve to empty
-    locations under the test sandbox — otherwise the user's real
-    installed skills leak into every test."""
+    """Resolve user skill roots inside the sandbox on every platform."""
     fake_home = tmp_path / "isolated-home"
     fake_home.mkdir()
     monkeypatch.setenv("HOME", str(fake_home))
+    # Path.expanduser() uses USERPROFILE instead of HOME on Windows.
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
     # Neutralize the package-bundled roots so these unit tests exercise the
     # scanning primitive in isolation; bundled discovery is covered explicitly.
     monkeypatch.setattr("openkb.agent.skills.BUNDLED_SKILL_ROOTS", ())

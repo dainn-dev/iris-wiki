@@ -18,6 +18,7 @@ export const NAMESPACES = [
   "chat",
   "artifacts",
   "backup",
+  "auth",
 ] as const
 
 void i18n

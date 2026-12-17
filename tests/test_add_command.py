@@ -320,6 +320,11 @@ class TestAddCommand:
         expected = list(sorted(contents))
         assert seen == expected
         registry = HashRegistry(kb_dir / ".openkb" / "hashes.json").all_entries()
+        from datetime import datetime, timedelta
+
+        for meta in registry.values():
+            assert meta.pop("uploaded_by") == "cli"
+            assert datetime.fromisoformat(meta.pop("uploaded_at")).utcoffset() == timedelta(0)
         assert list(registry.items()) == [
             (
                 HashRegistry.hash_file(docs_dir / f"{name}.md"),

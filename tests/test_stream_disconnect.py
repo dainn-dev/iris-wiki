@@ -23,6 +23,9 @@ from unittest.mock import AsyncMock, MagicMock
 from openkb import api_helpers
 from openkb.api_helpers import _stream_deck, _stream_recompile, _stream_skill
 from openkb.api_models import DeckRequest, RecompileRequest, SkillRequest
+from openkb.auth import Principal
+
+_ADMIN = Principal("admin@example.com", "admin", "user")
 
 
 def _fake_request(disconnected: bool) -> MagicMock:
@@ -62,10 +65,15 @@ def test_recompile_stream_stops_and_releases_lock_on_disconnect(monkeypatch):
             yield ev
 
     monkeypatch.setattr(api_helpers, "iter_recompile", fake_iter_recompile)
+    monkeypatch.setattr(api_helpers, "audit_recompile", AsyncMock())
 
     lock = asyncio.Lock()
     request = RecompileRequest(kb="k", all_docs=True)
-    frames = _drain(_stream_recompile(request, Path("."), lock, _fake_request(True), bundle=None))
+    frames = _drain(
+        _stream_recompile(
+            request, Path("."), lock, _fake_request(True), bundle=None, principal=_ADMIN
+        )
+    )
 
     names = _event_names(frames)
     # Breaks at the top of the loop, so no plan/doc/final is forwarded.
@@ -85,10 +93,15 @@ def test_recompile_stream_completes_and_releases_lock_when_connected(monkeypatch
         yield {"event": "final", "recompiled": 1, "skipped": 0}
 
     monkeypatch.setattr(api_helpers, "iter_recompile", fake_iter_recompile)
+    monkeypatch.setattr(api_helpers, "audit_recompile", AsyncMock())
 
     lock = asyncio.Lock()
     request = RecompileRequest(kb="k", all_docs=True)
-    frames = _drain(_stream_recompile(request, Path("."), lock, _fake_request(False), bundle=None))
+    frames = _drain(
+        _stream_recompile(
+            request, Path("."), lock, _fake_request(False), bundle=None, principal=_ADMIN
+        )
+    )
 
     names = _event_names(frames)
     assert names == ["start", "plan", "doc", "final", "done"]

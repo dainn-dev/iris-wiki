@@ -23,9 +23,9 @@ export function useCustomModels(draftModels?: CustomModel[]): CustomModel[] {
   useEffect(() => {
     if (useDraft) return
     let cancelled = false
-    void getGlobalConfig().then((config) => {
+    void getGlobalConfig({ silentForbidden: true }).then((config) => {
       if (!cancelled) setManual(config.custom_models ?? [])
-    }).catch(() => {})
+    }).catch(() => { if (!cancelled) setManual([]) })
     return () => { cancelled = true }
   }, [version, useDraft])
 

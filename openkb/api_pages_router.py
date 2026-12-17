@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
 
-from openkb.api_helpers import _resolve_kb, require_bearer_token
+from openkb.api_helpers import _resolve_kb
 from openkb.api_models import (
     PageDeleteRequest,
     PageDeleteResponse,
@@ -26,7 +26,9 @@ from openkb.api_models import (
     PageRequest,
     PageResponse,
 )
+from openkb.auth import Principal
 from openkb.page_ops import delete_wiki_page, edit_wiki_page, page_link_context
+from openkb.permissions import require_permission
 
 pages_router = APIRouter()
 
@@ -34,7 +36,7 @@ pages_router = APIRouter()
 @pages_router.post("/api/v1/page", response_model=PageResponse)
 async def page_endpoint(
     request: PageRequest,
-    _: None = Depends(require_bearer_token),
+    _: Principal = Depends(require_permission("kb.read")),
 ) -> PageResponse:
     kb_dir = _resolve_kb(request.kb)
     wiki_dir = (kb_dir / "wiki").resolve()
@@ -52,7 +54,7 @@ async def page_endpoint(
 async def wiki_image_endpoint(
     kb: str = Query(...),
     path: str = Query(...),
-    _: None = Depends(require_bearer_token),
+    _: Principal = Depends(require_permission("kb.read")),
 ) -> FileResponse:
     """Serve one extracted wiki image (`wiki/sources/images/...`).
 
@@ -77,7 +79,9 @@ async def wiki_image_endpoint(
         rel = f"sources/{stripped}"
         base = wiki_dir
     else:
-        raise HTTPException(status_code=400, detail="Image path must start with 'sources/' or 'images/'.")
+        raise HTTPException(
+            status_code=400, detail="Image path must start with 'sources/' or 'images/'."
+        )
 
     target = (base / rel).resolve()
     if not target.is_relative_to(wiki_dir):
@@ -92,7 +96,7 @@ async def wiki_image_endpoint(
 @pages_router.post("/api/v1/page/delete", response_model=PageDeleteResponse)
 async def delete_page_endpoint(
     request: PageDeleteRequest,
-    _: None = Depends(require_bearer_token),
+    _: Principal = Depends(require_permission("page.delete")),
 ) -> PageDeleteResponse:
     kb_dir = _resolve_kb(request.kb)
     try:
@@ -109,7 +113,7 @@ async def delete_page_endpoint(
 @pages_router.post("/api/v1/page/links", response_model=PageLinksResponse)
 async def page_links_endpoint(
     request: PageLinksRequest,
-    _: None = Depends(require_bearer_token),
+    _: Principal = Depends(require_permission("kb.read")),
 ) -> PageLinksResponse:
     kb_dir = _resolve_kb(request.kb)
     try:
@@ -124,7 +128,7 @@ async def page_links_endpoint(
 @pages_router.put("/api/v1/page", response_model=PageEditResponse)
 async def edit_page_endpoint(
     request: PageEditRequest,
-    _: None = Depends(require_bearer_token),
+    _: Principal = Depends(require_permission("page.edit")),
 ) -> PageEditResponse:
     kb_dir = _resolve_kb(request.kb)
     try:

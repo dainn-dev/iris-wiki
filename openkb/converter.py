@@ -9,6 +9,7 @@ import shutil
 import unicodedata
 from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pymupdf
@@ -61,6 +62,22 @@ def _sanitize_stem(stem: str) -> str:
     return _SAFE_STEM_RE.sub("-", normalized).strip("-") or "document"
 
 
+def artifact_name_key(name: str) -> str:
+    """Compare artifacts portably across case- and normalization-insensitive filesystems."""
+    return unicodedata.normalize("NFKC", name).casefold()
+
+
+def raw_name_taken(path: Path) -> bool:
+    # Check the filesystem itself as well (e.g. a Windows short-name alias).
+    if path.exists() or path.is_symlink():
+        return True
+    try:
+        key = artifact_name_key(path.name)
+        return any(artifact_name_key(entry.name) == key for entry in path.parent.iterdir())
+    except FileNotFoundError:
+        return False
+
+
 def _name_taken(candidate: str, registry: HashRegistry) -> bool:
     """True when ``candidate`` is claimed by another registered document.
 
@@ -70,11 +87,60 @@ def _name_taken(candidate: str, registry: HashRegistry) -> bool:
     or out-of-contract manual drops — both are overwritten, matching
     pre-collision-fix behaviour for unclaimed files.
     """
+    key = artifact_name_key(candidate)
+    return any(
+        artifact_name_key(meta.get("doc_name") or Path(meta.get("name", "")).stem) == key
+        for meta in registry.all_entries().values()
+    )
+
+
+class AddOwnershipConflict(Exception):
+    """The ingest would replace or adopt an existing foreign document."""
+
+
+def check_add_ownership(
+    registry: HashRegistry, kb_dir: Path, upload_path: Path, doc_name: str, owner: str
+) -> None:
+    """Guard the union of path adoption, artifact writes and registry removal.
+
+    Check all entries, not just the first match returned by path/stem lookup:
+    older registries may reference shared paths or have duplicate names.
+    """
+    path_keys = {
+        artifact_name_key(_registry_path(path, kb_dir))
+        for path in (
+            upload_path,
+            kb_dir / "wiki" / "summaries" / f"{doc_name}.md",
+            kb_dir / "wiki" / "sources" / f"{doc_name}.md",
+            kb_dir / "wiki" / "sources" / f"{doc_name}.json",
+            kb_dir / "wiki" / "sources" / "images" / doc_name,
+        )
+    }
+    doc_key = artifact_name_key(doc_name)
+    filename_key = artifact_name_key(upload_path.name)
     for meta in registry.all_entries().values():
-        entry_name = meta.get("doc_name") or Path(meta.get("name", "")).stem
-        if unicodedata.normalize("NFKC", entry_name) == candidate:
-            return True
-    return False
+        if meta.get("uploaded_by") == owner:
+            continue
+        name = meta.get("name", "")
+        stored_doc = meta.get("doc_name")
+        entry_doc = stored_doc or Path(name).stem
+        paths = [meta.get(field) for field in ("path", "raw_path", "source_path")]
+        if not meta.get("raw_path") and name and meta.get("origin") != "cloud":
+            paths.append(f"raw/{name}")
+        if (
+            artifact_name_key(entry_doc) == doc_key
+            # _publish_add also deletes old entries by filename when doc_name is missing.
+            or (not stored_doc and artifact_name_key(name) == filename_key)
+            or any(artifact_name_key(path) in path_keys for path in paths if path)
+        ):
+            raise AddOwnershipConflict(
+                "This upload would replace a document you do not own. "
+                "Rename the file or ask an admin."
+            )
+
+
+def upload_metadata(uploaded_by: str) -> dict[str, str]:
+    return {"uploaded_by": uploaded_by, "uploaded_at": datetime.now(timezone.utc).isoformat()}
 
 
 def resolve_doc_name(
@@ -131,10 +197,15 @@ def resolve_doc_name_from_key(stem: str, path_key: str, registry: HashRegistry) 
         if stored:
             return stored
 
-    candidate = _sanitize_stem(stem)
-    if _name_taken(candidate, registry):
-        digest = hashlib.sha256(path_key.encode("utf-8")).hexdigest()[:_SUFFIX_LEN]
-        return f"{candidate}-{digest}"
+    base = _sanitize_stem(stem)
+    if not _name_taken(base, registry):
+        return base
+    digest = hashlib.sha256(path_key.encode("utf-8")).hexdigest()[:_SUFFIX_LEN]
+    candidate = f"{base}-{digest}"
+    counter = 1
+    while _name_taken(candidate, registry):
+        candidate = f"{base}-{digest}-{counter}"
+        counter += 1
     return candidate
 
 
@@ -149,6 +220,7 @@ def convert_document(
     kb_dir: Path,
     *,
     staging_dir: Path | None = None,
+    upload_path: Path | None = None,
 ) -> ConvertResult:
     """Convert a document and integrate it into the knowledge base.
 
@@ -159,6 +231,8 @@ def convert_document(
     4. If ``.md`` — read, process relative images, save to ``wiki/sources/``.
     5. Otherwise — run MarkItDown, extract base64 images, save to ``wiki/sources/``.
     The caller registers the hash after successfully compiling and publishing.
+    REST uploads read bytes from private staging; ``upload_path`` is their
+    reserved live raw path and provides the stable document identity.
     """
     # Staged conversion never mutates live files or backfills registry entries.
     with kb_ingest_lock(kb_dir / ".openkb") if staging_dir is None else nullcontext():
@@ -183,8 +257,9 @@ def convert_document(
                 file_hash=file_hash,
                 doc_name=stored.get("doc_name") or Path(stored.get("name", src.name)).stem,
             )
+        identity_path = upload_path if upload_path is not None else src
         doc_name = resolve_doc_name(
-            src,
+            identity_path,
             kb_dir,
             registry,
             persist_legacy=staging_dir is None,
@@ -199,7 +274,10 @@ def convert_document(
             # Watch mode: the file already lives in raw/ — don't copy/rename.
             raw_dest = src
         else:
-            raw_dest = raw_dir / f"{doc_name}{src.suffix.lower()}"
+            raw_name = (
+                upload_path.name if upload_path is not None else f"{doc_name}{src.suffix.lower()}"
+            )
+            raw_dest = raw_dir / raw_name
             shutil.copy2(src, raw_dest)
 
         # ------------------------------------------------------------------

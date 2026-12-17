@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import stat
 import threading
 
@@ -118,7 +119,10 @@ def test_atomic_write_text_preserves_existing_mode(tmp_path):
     atomic_write_text(target, "second")
 
     assert target.read_text(encoding="utf-8") == "second"
-    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+    # Windows st_mode does not represent POSIX owner/group/other
+    # permission bits, so this assertion is only meaningful on POSIX.
+    if os.name != "nt":
+        assert stat.S_IMODE(target.stat().st_mode) == 0o640
 
 
 def test_atomic_write_json_replaces_file(tmp_path):

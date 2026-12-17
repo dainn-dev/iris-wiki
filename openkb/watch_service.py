@@ -130,7 +130,7 @@ def _process_file(state: WatcherState, raw_path: str) -> None:
         },
     )
     try:
-        result = _add_for_api(path, state.kb_dir, bundle=state.bundle)
+        result = _add_for_api(path, state.kb_dir, bundle=state.bundle, uploaded_by="watcher")
     except Exception as exc:  # worker must never die
         _record_event(
             state,

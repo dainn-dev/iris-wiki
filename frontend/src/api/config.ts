@@ -61,8 +61,8 @@ export interface GlobalConfigPatch {
   kb_root?: string | null
 }
 
-export function getGlobalConfig(): Promise<GlobalConfig> {
-  return apiFetch<GlobalConfig>("/api/v1/config")
+export function getGlobalConfig({ silentForbidden = false } = {}): Promise<GlobalConfig> {
+  return apiFetch<GlobalConfig>("/api/v1/config", { silentForbidden })
 }
 
 /** Model ids advertised by the configured API base (`{base}/models`).
@@ -76,6 +76,7 @@ export interface ModelList {
 export function getModelList(kb?: string): Promise<ModelList> {
   return apiFetch<ModelList>(
     `/api/v1/config/models${kb ? `?kb=${encodeURIComponent(kb)}` : ""}`,
+    { silentForbidden: true },
   )
 }
 

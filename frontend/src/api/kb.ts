@@ -99,8 +99,8 @@ export interface KbConfigPatch {
   openai_api_base?: string | null
 }
 
-export function getKbConfig(kb: string): Promise<KbConfig> {
-  return apiFetch<KbConfig>(`/api/v1/kb/config?kb=${encodeURIComponent(kb)}`)
+export function getKbConfig(kb: string, { silentForbidden = false } = {}): Promise<KbConfig> {
+  return apiFetch<KbConfig>(`/api/v1/kb/config?kb=${encodeURIComponent(kb)}`, { silentForbidden })
 }
 
 export function patchKbConfig(kb: string, patch: KbConfigPatch): Promise<KbConfig> {

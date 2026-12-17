@@ -5,6 +5,7 @@ import { Plus, FileText } from 'lucide-react'
 import { listKbs, type KbSummary } from '@/api/kb'
 import CreateKbDialog from '@/components/CreateKbDialog'
 import RestoreBackupDialog from '@/components/RestoreBackupDialog'
+import { useAuth } from '@/lib/auth-context'
 import { cn } from '@/lib/utils'
 
 /** Decorative accent colors, cycled by position — the API carries no color. */
@@ -14,6 +15,7 @@ const dotFor = (i: number) => DOTS[i % DOTS.length]
 export default function KbList() {
   const { t } = useTranslation(['kbList', 'common'])
   const navigate = useNavigate()
+  const { can } = useAuth()
   const [kbs, setKbs] = useState<KbSummary[]>([])
 
   // Date formatting stays a runtime value; only the surrounding copy is i18n'd.
@@ -39,19 +41,23 @@ export default function KbList() {
         {/* pr-28 reserves the global top-right chrome lane (theme pill + future
             i18n switcher, see App.tsx) so 新建知识库 never sits under the pill.
             Only this control row reserves — the card grid below keeps full width. */}
-        <div className="flex flex-wrap items-end justify-between gap-4 anim-fade-up pr-28">
+        <div className="flex flex-wrap items-end justify-between gap-4 anim-fade-up pr-28 workbench-chrome-lane">
           <div>
             <h1 className="text-[22px] font-extrabold tracking-tight text-foreground">{t('title')}</h1>
             <p className="mt-1 text-[13px] text-muted-foreground">{t('subtitle')}</p>
           </div>
-          <div className="flex items-center gap-2.5">
-            <RestoreBackupDialog />
-            <CreateKbDialog>
-              <button className="inline-flex items-center gap-1.5 h-9 px-4 rounded-xl bg-accent-brand text-white text-[13px] font-medium hover:opacity-90 shadow-sm transition duration-fast ease-out-apple active:scale-[0.97]">
-                <Plus className="w-4 h-4" />{t('common:actions.newKb')}
-              </button>
-            </CreateKbDialog>
-          </div>
+          {(can('backup') || can('kb.create')) && (
+            <div className="flex items-center gap-2.5">
+              <RestoreBackupDialog />
+              {can('kb.create') && (
+                <CreateKbDialog>
+                  <button className="inline-flex items-center gap-1.5 h-9 px-4 rounded-xl bg-accent-brand text-white text-[13px] font-medium hover:opacity-90 shadow-sm transition duration-fast ease-out-apple active:scale-[0.97]">
+                    <Plus className="w-4 h-4" />{t('common:actions.newKb')}
+                  </button>
+                </CreateKbDialog>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="mt-6 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-4">

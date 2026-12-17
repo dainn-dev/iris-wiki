@@ -20,7 +20,7 @@ from fastapi import (
     Request,
     status,
 )
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from openkb.add_service import UploadRegistry
@@ -28,29 +28,30 @@ from openkb.agent.chat import build_chat_session_agent, iter_chat_turn_events
 from openkb.agent.chat_session import delete_session, list_sessions, load_session
 from openkb.agent.query import build_run_config_from_bundle, run_query
 from openkb.api_add_router import add_router
+from openkb.api_auth_router import AuthRateLimiter, auth_router
 from openkb.api_backup_router import backup_router
+from openkb.api_chatgpt_router import ChatGPTConnection, chatgpt_router
 from openkb.api_config import apply_kb_config_patch, read_kb_config
 from openkb.api_config_router import config_router
 from openkb.api_connectors_router import connectors_router
 from openkb.api_documents_router import documents_router
+from openkb.api_generation_router import generation_router
 from openkb.api_graph import graph_router
 from openkb.api_helpers import (
     _configure_cors,
     _init_kb_for_api,
-    _iter_deck,
-    _iter_skill,
     _load_or_create_session,
     _mount_web_ui,
     _resolve_kb,
     _save_query_answer,
     _stream_chat,
-    _stream_deck,
     _stream_query,
     _stream_recompile,
     _stream_remove,
-    _stream_skill,
     _stream_watch_events,
-    require_bearer_token,
+    audit_recompile,
+    audit_remove,
+    document_owner_check,
 )
 from openkb.api_kbs import _list_knowledge_bases
 from openkb.api_kbs_router import kbs_router
@@ -62,9 +63,6 @@ from openkb.api_models import (
     ChatSessionListResponse,
     ChatSessionLoadRequest,
     ChatSessionLoadResponse,
-    DeckListResponse,
-    DeckRequest,
-    DeckResponse,
     EnvWritten,
     InitRequest,
     InitResponse,
@@ -82,15 +80,14 @@ from openkb.api_models import (
     RecompileResponse,
     RemoveRequest,
     RemoveResponse,
-    SkillListResponse,
-    SkillRequest,
-    SkillResponse,
     StatusResponse,
     WatchStartRequest,
     WatchStatusResponse,
 )
 from openkb.api_output import output_router
 from openkb.api_pages_router import pages_router
+from openkb.auth import Principal, auth_error_response, protect_access_log
+from openkb.auth_store import AuthError, auth_mode
 from openkb.backup_service import TransferRegistry
 from openkb.cli import (
     get_kb_list,
@@ -108,6 +105,12 @@ from openkb.config import (
 )
 from openkb.connectors.sync_service import GDriveSyncRegistry
 from openkb.log import append_log
+from openkb.permissions import (
+    can_remove_document,
+    enforce_permission,
+    has_permission,
+    require_permission,
+)
 from openkb.watch_service import WatchRegistry
 
 logger = logging.getLogger(__name__)
@@ -126,6 +129,7 @@ def create_app() -> FastAPI:
     gdrive_registry = GDriveSyncRegistry()
     upload_registry = UploadRegistry()
     backup_registry = TransferRegistry()
+    protect_access_log()
 
     # Per-KB asyncio locks for async mutation endpoints (lint/recompile).
     # kb_ingest_lock tracks reentrancy in threading.local, but the event loop
@@ -144,16 +148,11 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        # Auth is opt-in (see require_bearer_token). Warn once at server startup
-        # when no token is configured, so an exposed deployment is never
-        # silently world-open. Fires for every launch path (uvicorn/gunicorn/
-        # the openkb-api CLI); harmless on loopback. (create_app() can't see the
-        # bind host under a factory launch, so this is host-agnostic.)
-        if not os.environ.get("OPENKB_API_TOKEN"):
+        # Factory launches do not expose the bind host. Warn only in open mode.
+        if await run_in_threadpool(auth_mode) == "open":
             logger.warning(
-                "OPENKB_API_TOKEN is not set — the REST API is unauthenticated. "
-                "This is fine for local use; set OPENKB_API_TOKEN to require a "
-                "bearer token before exposing the server on a reachable interface."
+                "The REST API is unauthenticated. Before exposing it, configure "
+                "an admin user or set OPENKB_API_TOKEN."
             )
         await run_in_threadpool(backup_registry.sweep_startup)
         gdrive_registry.resume_all()
@@ -168,10 +167,20 @@ def create_app() -> FastAPI:
     app.state.gdrive_registry = gdrive_registry
     app.state.upload_registry = upload_registry
     app.state.backup_registry = backup_registry
+    app.state.chatgpt_connection = ChatGPTConnection()
+    # Rate limiting is in-memory and therefore per PROCESS: a multi-worker
+    # deployment (e.g. multiple uvicorn workers) gets one independent bucket
+    # per worker rather than one shared bucket. Acceptable for this phase —
+    # cross-worker limiting would need a shared store (e.g. a file or a cache
+    # server) this module deliberately does not add.
+    app.state.auth_limiter = AuthRateLimiter()
 
     _configure_cors(app)
+    app.add_exception_handler(AuthError, auth_error_response)
     app.include_router(add_router)
+    app.include_router(auth_router)
     app.include_router(backup_router)
+    app.include_router(chatgpt_router)
     app.include_router(graph_router)
     app.include_router(output_router)
     app.include_router(config_router)
@@ -182,13 +191,13 @@ def create_app() -> FastAPI:
 
     @app.get("/api/v1/kbs", response_model=KbListResponse)
     async def list_kbs_endpoint(
-        _: None = Depends(require_bearer_token),
+        _: Principal = Depends(require_permission("kb.read")),
     ) -> KbListResponse:
         return KbListResponse(**_list_knowledge_bases())
 
     @app.get("/api/v1/meta", response_model=MetaResponse)
     async def meta_endpoint(
-        _: None = Depends(require_bearer_token),
+        _: Principal = Depends(require_permission("kb.read")),
     ) -> MetaResponse:
         from openkb import __version__
 
@@ -197,14 +206,14 @@ def create_app() -> FastAPI:
     @app.get("/api/v1/kb/config", response_model=KbConfigResponse)
     async def kb_config_get_endpoint(
         kb: str = Query(...),
-        _: None = Depends(require_bearer_token),
+        _: Principal = Depends(require_permission("kb.read")),
     ) -> KbConfigResponse:
         return read_kb_config(_resolve_kb(kb))
 
     @app.patch("/api/v1/kb/config", response_model=KbConfigResponse)
     async def kb_config_patch_endpoint(
         request: KbConfigPatchRequest,
-        _: None = Depends(require_bearer_token),
+        _: Principal = Depends(require_permission("kb.config")),
     ) -> KbConfigResponse:
         # The merge-PATCH is a read-modify-write over config.yaml + .env; hold
         # the per-KB mutation lock so two concurrent patches cannot drop fields.
@@ -216,7 +225,7 @@ def create_app() -> FastAPI:
     @app.post("/api/v1/init", response_model=InitResponse)
     async def init_endpoint(
         request: InitRequest,
-        _: None = Depends(require_bearer_token),
+        _: Principal = Depends(require_permission("kb.create")),
     ) -> InitResponse:
         try:
             kb_name = validate_kb_name(request.kb)
@@ -254,8 +263,10 @@ def create_app() -> FastAPI:
     async def query_endpoint(
         request: QueryRequest,
         fastapi_request: Request,
-        _: None = Depends(require_bearer_token),
+        principal: Principal = Depends(require_permission("chat")),
     ) -> Any:
+        if request.save:
+            enforce_permission(principal, "page.edit")
         kb_dir = _resolve_kb(request.kb)
         bundle = resolve_credential_bundle(kb_dir)
         config = resolve_effective_config(kb_dir)[0]
@@ -295,11 +306,12 @@ def create_app() -> FastAPI:
     async def chat_endpoint(
         request: ChatRequest,
         fastapi_request: Request,
-        _: None = Depends(require_bearer_token),
+        principal: Principal = Depends(require_permission("chat")),
     ) -> Any:
         kb_dir = _resolve_kb(request.kb)
         bundle = resolve_credential_bundle(kb_dir)
-        session = _load_or_create_session(kb_dir, request.session_id)
+        session = _load_or_create_session(kb_dir, request.session_id, owner=principal.id)
+        read_only = not has_permission(principal, "page.edit")
         # A per-request model override switches this session's model before the
         # run_config/agent are built; save() persists the choice immediately so
         # it survives a failed turn and is returned by /chat/sessions/load.
@@ -310,14 +322,16 @@ def create_app() -> FastAPI:
 
         if request.stream:
             return StreamingResponse(
-                _stream_chat(request, kb_dir, session, fastapi_request, bundle=bundle),
+                _stream_chat(
+                    request, kb_dir, session, fastapi_request, bundle=bundle, read_only=read_only
+                ),
                 media_type="text/event-stream",
             )
 
         try:
             answer = ""
             append_log(kb_dir / "wiki", "query", request.message)
-            agent = build_chat_session_agent(kb_dir, session, bundle=bundle)
+            agent = build_chat_session_agent(kb_dir, session, bundle=bundle, read_only=read_only)
             async for event in iter_chat_turn_events(
                 agent, session, request.message, run_config=run_config
             ):
@@ -337,7 +351,7 @@ def create_app() -> FastAPI:
     @app.post("/api/v1/chat/sessions", response_model=ChatSessionListResponse)
     async def chat_sessions_endpoint(
         request: KbRequest,
-        _: None = Depends(require_bearer_token),
+        _: Principal = Depends(require_permission("chat")),
     ) -> ChatSessionListResponse:
         kb_dir = _resolve_kb(request.kb)
         try:
@@ -352,7 +366,7 @@ def create_app() -> FastAPI:
     @app.post("/api/v1/chat/sessions/load", response_model=ChatSessionLoadResponse)
     async def chat_session_load_endpoint(
         request: ChatSessionLoadRequest,
-        _: None = Depends(require_bearer_token),
+        _: Principal = Depends(require_permission("chat")),
     ) -> ChatSessionLoadResponse:
         kb_dir = _resolve_kb(request.kb)
         try:
@@ -380,11 +394,21 @@ def create_app() -> FastAPI:
     @app.post("/api/v1/chat/sessions/delete", response_model=ChatSessionDeleteResponse)
     async def chat_session_delete_endpoint(
         request: ChatSessionDeleteRequest,
-        _: None = Depends(require_bearer_token),
+        principal: Principal = Depends(require_permission("chat")),
     ) -> ChatSessionDeleteResponse:
         kb_dir = _resolve_kb(request.kb)
         try:
+            if not has_permission(principal, "users.manage"):
+                session = load_session(kb_dir, request.session_id)
+                if session.owner != principal.id:
+                    raise AuthError("forbidden", "You can only delete your own chat sessions.", 403)
             deleted = delete_session(kb_dir, request.session_id)
+        except AuthError:
+            raise
+        except FileNotFoundError:
+            deleted = False
+        except ValueError as exc:
+            raise HTTPException(400, "Invalid chat session ID.") from exc
         except Exception as exc:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -400,21 +424,24 @@ def create_app() -> FastAPI:
     @app.post("/api/v1/list", response_model=ListResponse)
     async def list_endpoint(
         request: KbRequest,
-        _: None = Depends(require_bearer_token),
+        principal: Principal = Depends(require_permission("kb.read")),
     ) -> ListResponse:
         kb_dir = _resolve_kb(request.kb)
         try:
-            return ListResponse(**get_kb_list(kb_dir))
+            inventory = get_kb_list(kb_dir)
         except Exception as exc:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=f"List failed: {exc}",
             ) from exc
+        for doc in inventory["documents"]:
+            doc["can_remove"] = can_remove_document(principal, doc.get("uploaded_by"))
+        return ListResponse(**inventory)
 
     @app.post("/api/v1/status", response_model=StatusResponse)
     async def status_endpoint(
         request: KbRequest,
-        _: None = Depends(require_bearer_token),
+        _: Principal = Depends(require_permission("kb.read")),
     ) -> StatusResponse:
         kb_dir = _resolve_kb(request.kb)
         try:
@@ -428,8 +455,10 @@ def create_app() -> FastAPI:
     @app.post("/api/v1/lint", response_model=LintResponse)
     async def lint_endpoint(
         request: LintRequest,
-        _: None = Depends(require_bearer_token),
+        principal: Principal = Depends(require_permission("lint")),
     ) -> LintResponse:
+        if request.fix:
+            enforce_permission(principal, "lint.fix")
         kb_dir = _resolve_kb(request.kb)
         bundle = resolve_credential_bundle(kb_dir)
         try:
@@ -448,12 +477,14 @@ def create_app() -> FastAPI:
     @app.post("/api/v1/remove", response_model=RemoveResponse)
     async def remove_endpoint(
         request: RemoveRequest,
-        _: None = Depends(require_bearer_token),
+        fastapi_request: Request,
+        principal: Principal = Depends(require_permission("doc.remove_own")),
     ) -> Any:
         kb_dir = _resolve_kb(request.kb)
+        ip = fastapi_request.client.host if fastapi_request.client else None
         if request.stream:
             return StreamingResponse(
-                _stream_remove(request, kb_dir),
+                _stream_remove(request, kb_dir, principal=principal, ip=ip),
                 media_type="text/event-stream",
             )
         result = await run_in_threadpool(
@@ -463,8 +494,11 @@ def create_app() -> FastAPI:
             keep_raw=request.keep_raw,
             keep_empty=request.keep_empty,
             dry_run=request.dry_run,
+            can_remove=document_owner_check(principal),
         )
-        status_value = result.get("status")
+        status_value = audit_remove(request, principal, ip, result)
+        if status_value == "forbidden":
+            raise AuthError("forbidden", result["message"], 403)
         if status_value == "not_found":
             raise HTTPException(
                 status_code=404, detail=result.get("message", "Document not found.")
@@ -483,14 +517,20 @@ def create_app() -> FastAPI:
     async def recompile_endpoint(
         request: RecompileRequest,
         fastapi_request: Request,
-        _: None = Depends(require_bearer_token),
+        principal: Principal = Depends(require_permission("doc.remove_own")),
     ) -> Any:
+        if request.all_docs:
+            enforce_permission(principal, "doc.recompile_all")
+        if request.refresh_schema:
+            enforce_permission(principal, "kb.config")
         kb_dir = _resolve_kb(request.kb)
         bundle = resolve_credential_bundle(kb_dir)
         if request.stream:
             lock = _kb_mutation_lock(request.kb)
             return StreamingResponse(
-                _stream_recompile(request, kb_dir, lock, fastapi_request, bundle=bundle),
+                _stream_recompile(
+                    request, kb_dir, lock, fastapi_request, bundle=bundle, principal=principal
+                ),
                 media_type="text/event-stream",
             )
         # Aggregate the async generator into a single JSON response. Terminal
@@ -508,6 +548,7 @@ def create_app() -> FastAPI:
                 dry_run=request.dry_run,
                 refresh_schema=request.refresh_schema,
                 bundle=bundle,
+                can_recompile=document_owner_check(principal),
             ):
                 name = event.get("event")
                 if name == "plan":
@@ -518,7 +559,10 @@ def create_app() -> FastAPI:
                     candidates = event.get("candidates")
                 elif name == "final":
                     result = event
+        await audit_recompile(request, fastapi_request, principal, error_code)
         if error_code is not None:
+            if error_code == 403:
+                raise AuthError("forbidden", error_message or "Recompile denied.", 403)
             if error_code == 409 and candidates is not None:
                 raise HTTPException(
                     status_code=409,
@@ -538,7 +582,7 @@ def create_app() -> FastAPI:
     @app.post("/api/v1/watch/start", response_model=WatchStatusResponse)
     async def watch_start_endpoint(
         request: WatchStartRequest,
-        _: None = Depends(require_bearer_token),
+        _: Principal = Depends(require_permission("watch")),
     ) -> WatchStatusResponse:
         kb_dir = _resolve_kb(request.kb)
         try:
@@ -553,7 +597,7 @@ def create_app() -> FastAPI:
     @app.post("/api/v1/watch/stop", response_model=WatchStatusResponse)
     async def watch_stop_endpoint(
         request: KbRequest,
-        _: None = Depends(require_bearer_token),
+        _: Principal = Depends(require_permission("watch")),
     ) -> WatchStatusResponse:
         _resolve_kb(request.kb)
         if not registry.stop(request.kb):
@@ -569,7 +613,7 @@ def create_app() -> FastAPI:
     @app.post("/api/v1/watch/status", response_model=WatchStatusResponse)
     async def watch_status_endpoint(
         request: KbRequest,
-        _: None = Depends(require_bearer_token),
+        _: Principal = Depends(require_permission("kb.read")),
     ) -> WatchStatusResponse:
         _resolve_kb(request.kb)
         return WatchStatusResponse(**registry.status(request.kb))
@@ -580,7 +624,7 @@ def create_app() -> FastAPI:
         kb: str = Query(..., min_length=1),
         max_events: int | None = Query(default=None, ge=1),
         timeout_seconds: float | None = Query(default=None, ge=0),
-        _: None = Depends(require_bearer_token),
+        _: Principal = Depends(require_permission("kb.read")),
     ) -> Any:
         _resolve_kb(kb)
         return StreamingResponse(
@@ -588,149 +632,7 @@ def create_app() -> FastAPI:
             media_type="text/event-stream",
         )
 
-    @app.post("/api/v1/deck", response_model=DeckResponse)
-    async def deck_endpoint(
-        request: DeckRequest,
-        fastapi_request: Request,
-        _: None = Depends(require_bearer_token),
-    ) -> Any:
-        kb_dir = _resolve_kb(request.kb)
-        bundle = resolve_credential_bundle(kb_dir)
-        if request.stream:
-            lock = _kb_mutation_lock(request.kb)
-            return StreamingResponse(
-                _stream_deck(request, kb_dir, lock, fastapi_request, bundle=bundle),
-                media_type="text/event-stream",
-            )
-        error_code: int | None = None
-        error_message: str | None = None
-        result: dict = {}
-        async with _kb_mutation_lock(request.kb):
-            async for event in _iter_deck(request, kb_dir, bundle=bundle):
-                name = event.get("event")
-                if name == "error":
-                    error_code = event.get("code", 500)
-                    error_message = event.get("message", "Deck generation failed.")
-                elif name == "final":
-                    result = event
-        if error_code is not None:
-            raise HTTPException(status_code=error_code, detail=error_message)
-        return DeckResponse(name=result["name"], status=result["status"], path=result["path"])
-
-    @app.get("/api/v1/deck", response_model=DeckListResponse)
-    async def deck_list_endpoint(
-        kb: str = Query(...),
-        _: None = Depends(require_bearer_token),
-    ) -> DeckListResponse:
-        from openkb.deck import decks_root
-
-        kb_dir = _resolve_kb(kb)
-        root = decks_root(kb_dir)
-        decks = (
-            sorted(
-                p.name for p in root.iterdir() if p.is_dir() and not p.name.endswith("-workspace")
-            )
-            if root.is_dir()
-            else []
-        )
-        return DeckListResponse(decks=[{"name": n} for n in decks])
-
-    @app.get("/api/v1/deck/{name}")
-    async def deck_download_endpoint(
-        name: str,
-        kb: str = Query(...),
-        _: None = Depends(require_bearer_token),
-    ) -> Any:
-        from openkb.cli import _validate_skill_name
-        from openkb.deck import deck_dir, decks_root
-
-        if _validate_skill_name(name):
-            raise HTTPException(status_code=400, detail="Invalid deck name.")
-        kb_dir = _resolve_kb(kb)
-        root = decks_root(kb_dir).resolve()
-        target = deck_dir(kb_dir, name).resolve()
-        if not target.is_relative_to(root):
-            raise HTTPException(status_code=400, detail="Invalid deck name.")
-        index = target / "index.html"
-        if not index.is_file():
-            raise HTTPException(status_code=404, detail=f"Deck not found: {name}")
-        return FileResponse(index, media_type="text/html")
-
-    @app.post("/api/v1/skill", response_model=SkillResponse)
-    async def skill_endpoint(
-        request: SkillRequest,
-        fastapi_request: Request,
-        _: None = Depends(require_bearer_token),
-    ) -> Any:
-        kb_dir = _resolve_kb(request.kb)
-        bundle = resolve_credential_bundle(kb_dir)
-        if request.stream:
-            lock = _kb_mutation_lock(request.kb)
-            return StreamingResponse(
-                _stream_skill(request, kb_dir, lock, fastapi_request, bundle=bundle),
-                media_type="text/event-stream",
-            )
-        error_code: int | None = None
-        error_message: str | None = None
-        result: dict = {}
-        async with _kb_mutation_lock(request.kb):
-            async for event in _iter_skill(request, kb_dir, bundle=bundle):
-                name = event.get("event")
-                if name == "error":
-                    error_code = event.get("code", 500)
-                    error_message = event.get("message", "Skill generation failed.")
-                elif name == "final":
-                    result = event
-        if error_code is not None:
-            raise HTTPException(status_code=error_code, detail=error_message)
-        return SkillResponse(name=result["name"], status=result["status"], path=result["path"])
-
-    @app.get("/api/v1/skill", response_model=SkillListResponse)
-    async def skill_list_endpoint(
-        kb: str = Query(...),
-        _: None = Depends(require_bearer_token),
-    ) -> SkillListResponse:
-        from openkb.skill import skills_root
-
-        kb_dir = _resolve_kb(kb)
-        root = skills_root(kb_dir)
-        skills = (
-            sorted(
-                p.name for p in root.iterdir() if p.is_dir() and not p.name.endswith("-workspace")
-            )
-            if root.is_dir()
-            else []
-        )
-        return SkillListResponse(skills=[{"name": n} for n in skills])
-
-    @app.get("/api/v1/skill/{name}/archive")
-    async def skill_archive_endpoint(
-        name: str,
-        kb: str = Query(...),
-        _: None = Depends(require_bearer_token),
-    ) -> Any:
-        import io
-        import zipfile
-
-        from openkb.cli import _validate_skill_name
-        from openkb.skill import skill_dir, skills_root
-
-        if _validate_skill_name(name):
-            raise HTTPException(status_code=400, detail="Invalid skill name.")
-        kb_dir = _resolve_kb(kb)
-        root = skills_root(kb_dir).resolve()
-        target = skill_dir(kb_dir, name).resolve()
-        if not target.is_relative_to(root):
-            raise HTTPException(status_code=400, detail="Invalid skill name.")
-        if not target.is_dir():
-            raise HTTPException(status_code=404, detail=f"Skill not found: {name}")
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-            for f in target.rglob("*"):
-                if f.is_file():
-                    zf.write(f, f.relative_to(target))
-        buf.seek(0)
-        return StreamingResponse(buf, media_type="application/zip")
+    app.include_router(generation_router(_kb_mutation_lock))
 
     # Catch-all for unknown API paths so they return JSON 404 instead of being
     # swallowed by the StaticFiles mount below (which serves index.html for SPA

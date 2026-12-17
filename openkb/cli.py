@@ -69,12 +69,16 @@ from openkb.config import (
 )
 from openkb.add_coordinator import _cleanup_staging_dirs
 from openkb.converter import (
+    AddOwnershipConflict,
     ConvertResult,
     _registry_path,
     _sanitize_stem,
+    check_add_ownership,
     convert_document,
+    raw_name_taken,
     resolve_doc_name,
     resolve_doc_name_from_key,
+    upload_metadata,
 )
 from openkb.indexer import (
     IndexResult,
@@ -472,21 +476,34 @@ class _AddFailure:
     """Fixed user-facing diagnostic, never raw exception text."""
 
     message: str
+    denied: bool = False
 
 
 def _prepare_single_file(
-    file_path: Path, kb_dir: Path, staging_dir: Path, *, bundle=None
+    file_path: Path,
+    kb_dir: Path,
+    staging_dir: Path,
+    *,
+    bundle=None,
+    upload_path: Path | None = None,
+    restrict_owner: str | None = None,
 ) -> _PreparedAdd | _AddFailure:
     """Convert, index and generate into private staging or memory."""
     from openkb.agent.compiler import compile_long_doc, compile_short_doc
     from openkb.indexer import index_long_document
+    from openkb.state import HashRegistry
 
     config = resolve_effective_config(kb_dir)[0]
     model: str = config.get("model", DEFAULT_CONFIG["model"])
     concurrency = resolve_concurrency(config) or DEFAULT_COMPILE_CONCURRENCY
     click.echo(f"Adding: {file_path.name}")
     try:
-        result = convert_document(file_path, kb_dir, staging_dir=staging_dir)
+        if upload_path is not None:
+            result = convert_document(
+                file_path, kb_dir, staging_dir=staging_dir, upload_path=upload_path
+            )
+        else:
+            result = convert_document(file_path, kb_dir, staging_dir=staging_dir)
     except Exception as exc:
         click.echo(f"  [ERROR] Conversion failed: {exc}")
         logger.debug("Conversion traceback:", exc_info=True)
@@ -494,7 +511,18 @@ def _prepare_single_file(
     if result.skipped:
         return _PreparedAdd(result, None, None, {})
 
-    doc_name = result.doc_name or file_path.stem
+    doc_name = result.doc_name or (upload_path or file_path).stem
+    if restrict_owner is not None:
+        try:
+            check_add_ownership(
+                HashRegistry(kb_dir / ".openkb" / "hashes.json"),
+                kb_dir,
+                upload_path or file_path,
+                doc_name,
+                restrict_owner,
+            )
+        except AddOwnershipConflict as exc:
+            return _AddFailure(str(exc), denied=True)
     index_result = None
     page_bases: dict[Path, str | None] = {}
     try:
@@ -553,28 +581,54 @@ def add_single_file(
     *,
     stage: bool = True,
     bundle=None,
+    uploaded_by: str = "cli",
 ) -> AddOutcome:
     """Prepare a document, then publish it in a single serialized mutation."""
     if not stage:
         # Legacy non-staged mode writes live during conversion.
         with kb_ingest_lock(kb_dir / ".openkb"):
-            return _add_single_file_unstaged(file_path, kb_dir, bundle=bundle)
-    outcome = _add_staged_file(file_path, kb_dir, bundle=bundle)
+            return _add_single_file_unstaged(
+                file_path, kb_dir, bundle=bundle, uploaded_by=uploaded_by
+            )
+    outcome = _add_staged_file(file_path, kb_dir, bundle=bundle, uploaded_by=uploaded_by)
     return "failed" if isinstance(outcome, _AddFailure) else outcome
 
 
 def _add_staged_file(
-    file_path: Path, kb_dir: Path, *, bundle=None, stop: Event | None = None
+    file_path: Path,
+    kb_dir: Path,
+    *,
+    bundle=None,
+    stop: Event | None = None,
+    upload_path: Path | None = None,
+    uploaded_by: str = "cli",
+    restrict_owner: str | None = None,
 ) -> AddOutcome | _AddFailure:
     if bundle is None:
         _setup_llm_key(kb_dir)
     while stop is None or not stop.is_set():
         staging_dir = _staging_dir_for(kb_dir, file_path)
         try:
-            prepared = _prepare_single_file(file_path, kb_dir, staging_dir, bundle=bundle)
+            prepared = _prepare_single_file(
+                file_path,
+                kb_dir,
+                staging_dir,
+                bundle=bundle,
+                upload_path=upload_path,
+                restrict_owner=restrict_owner,
+            )
             if isinstance(prepared, _AddFailure):
                 return prepared
-            outcome = _commit_prepared_file(file_path, kb_dir, staging_dir, prepared, stop)
+            outcome = _commit_prepared_file(
+                upload_path or file_path,
+                kb_dir,
+                staging_dir,
+                prepared,
+                stop,
+                is_upload=upload_path is not None,
+                uploaded_by=uploaded_by,
+                restrict_owner=restrict_owner,
+            )
             if outcome is not None:
                 return outcome
             # Reprepare if the slug or a generated page changed under us.
@@ -589,7 +643,11 @@ def _commit_prepared_file(
     staging_dir: Path,
     prepared: _PreparedAdd,
     stop: Event | None,
-) -> AddOutcome | None:
+    *,
+    is_upload: bool = False,
+    uploaded_by: str = "cli",
+    restrict_owner: str | None = None,
+) -> AddOutcome | _AddFailure | None:
     from openkb.add_coordinator import DirtyRollbackError
     from openkb.indexer import publish_staged_index
     from openkb.state import HashRegistry
@@ -621,20 +679,17 @@ def _commit_prepared_file(
             if current != base:
                 return None
 
-        raw_path = result.raw_path
-        final_raw, _ = _final_artifact_paths(result, kb_dir)
-        if (
-            stop is not None
-            and raw_path is not None
-            and final_raw is not None
-            and final_raw != file_path
-            and final_raw.exists()
-            and raw_path.is_relative_to(staging_dir)
-        ):
-            # A reserved upload may own this unsuffixed raw filename even
-            # though it has not yet registered a hash. Keep our original copy.
-            raw_path.unlink()
-            result.raw_path = file_path
+        if restrict_owner is not None:
+            try:
+                check_add_ownership(
+                    registry, kb_dir, file_path, result.doc_name or file_path.stem, restrict_owner
+                )
+            except AddOwnershipConflict as exc:
+                return _AddFailure(str(exc), denied=True)
+
+        if is_upload and raw_name_taken(file_path):
+            # A different process claimed the planned raw path while we compiled.
+            return _AddFailure("The upload filename is now in use. Retry the upload.")
 
         def apply(snapshot: MutationSnapshot) -> str | None:
             doc_id = None
@@ -647,7 +702,9 @@ def _commit_prepared_file(
             return doc_id
 
         try:
-            return _publish_add(file_path, kb_dir, staging_dir, result, apply)
+            return _publish_add(
+                file_path, kb_dir, staging_dir, result, apply, uploaded_by=uploaded_by
+            )
         except DirtyRollbackError:
             # Stop before releasing the lock, including workers queued at commit.
             if stop is not None:
@@ -656,7 +713,7 @@ def _commit_prepared_file(
 
 
 def _add_single_file_unstaged(
-    file_path: Path, kb_dir: Path, *, bundle=None
+    file_path: Path, kb_dir: Path, *, bundle=None, uploaded_by: str = "cli"
 ) -> Literal["added", "skipped", "failed"]:
     """Convert, index, and compile a single document into the knowledge base.
 
@@ -773,7 +830,7 @@ def _add_single_file_unstaged(
 
         return index_result.doc_id if index_result is not None else None
 
-    return _publish_add(file_path, kb_dir, staging_dir, result, apply)
+    return _publish_add(file_path, kb_dir, staging_dir, result, apply, uploaded_by=uploaded_by)
 
 
 def _publish_add(
@@ -782,6 +839,8 @@ def _publish_add(
     staging_dir: Path | None,
     result: ConvertResult,
     apply: Callable[[MutationSnapshot], str | None],
+    *,
+    uploaded_by: str = "cli",
 ) -> AddOutcome:
     from openkb.state import HashRegistry
 
@@ -790,7 +849,7 @@ def _publish_add(
     final_raw, final_source = _final_artifact_paths(result, kb_dir)
 
     def commit_body(snapshot: MutationSnapshot) -> None:
-        publish_staged_tree(staging_dir, kb_dir, roots=("raw", "wiki/sources", "wiki/summaries"))
+        publish_staged_tree(staging_dir, kb_dir, roots=("wiki/sources", "wiki/summaries"))
         if final_raw is not None:
             result.raw_path = final_raw
         if final_source is not None:
@@ -806,6 +865,7 @@ def _publish_add(
                 "doc_name": doc_name,
                 "type": doc_type,
                 "path": _registry_path(file_path, kb_dir),
+                **upload_metadata(uploaded_by),
             }
             if result.raw_path is not None:
                 meta["raw_path"] = _registry_path(result.raw_path, kb_dir)
@@ -822,6 +882,8 @@ def _publish_add(
                 ):
                     registry.remove_by_hash(existing_hash)
             registry.add(result.file_hash, meta)
+        # Publish raw last so a watcher sees only content already registered.
+        publish_staged_tree(staging_dir, kb_dir, roots=("raw",))
 
     def append_ingest_log() -> None:
         append_log(kb_dir / "wiki", "ingest", file_path.name)
@@ -863,18 +925,35 @@ class AddFileResult:
     saved_path: str | None
     status: str
     message: str
+    denied: bool = False
 
 
 def _add_for_api(
-    file_path: Path, kb_dir: Path, *, bundle=None, _batch_stop: Event | None = None
+    file_path: Path,
+    kb_dir: Path,
+    *,
+    bundle=None,
+    _batch_stop: Event | None = None,
+    upload_path: Path | None = None,
+    uploaded_by: str = "cli",
+    restrict_owner: str | None = None,
 ) -> AddFileResult:
     """Run the add pipeline and return a structured result for the API.
 
     Shares the staged ingest pipeline with ``add_single_file``. Unlike the
     CLI's plain status, the API keeps safe preparation diagnostics. On
-    ``skipped``, the upload service removes the redundant raw copy.
+    ``skipped`` or ``failed``, no uploaded raw file is published.
     """
-    outcome = _add_staged_file(file_path, kb_dir, bundle=bundle, stop=_batch_stop)
+    outcome = _add_staged_file(
+        file_path,
+        kb_dir,
+        bundle=bundle,
+        stop=_batch_stop,
+        upload_path=upload_path,
+        uploaded_by=uploaded_by,
+        restrict_owner=restrict_owner,
+    )
+    saved_path = upload_path or file_path
     status_str = "failed" if isinstance(outcome, _AddFailure) else outcome
     if isinstance(outcome, _AddFailure):
         message = outcome.message
@@ -886,9 +965,10 @@ def _add_for_api(
         message = f"Added: {file_path.name}"
     return AddFileResult(
         original_name=file_path.name,
-        saved_path=str(file_path) if status_str == "added" else None,
+        saved_path=str(saved_path) if status_str == "added" else None,
         status=status_str,
         message=message,
+        denied=isinstance(outcome, _AddFailure) and outcome.denied,
     )
 
 
@@ -1005,6 +1085,7 @@ def import_from_pageindex_cloud(doc_id: str, kb_dir: Path) -> Literal["added", "
                         kb_dir / "wiki" / "sources" / f"{doc_name}.json", kb_dir
                     ),
                     "doc_id": doc_id,
+                    **upload_metadata("cloud"),
                 }
                 registry.remove_by_doc_name(doc_name)
                 registry.add(synthetic_hash, meta)
@@ -1839,6 +1920,7 @@ def run_remove_for_api(
     keep_raw: bool = False,
     keep_empty: bool = False,
     dry_run: bool = False,
+    can_remove: Callable[[dict], bool] | None = None,
 ) -> dict:
     """Resolve ``identifier`` and run remove under the KB ingest lock.
 
@@ -1846,14 +1928,19 @@ def run_remove_for_api(
     plan + execute all run inside ``kb_ingest_lock`` so concurrent
     add/remove can't interleave (matching the CLI's ``@_with_kb_lock``).
 
+    ``can_remove``, when given, is checked against the resolved registry
+    entry (including for ``dry_run``) — an ownership gate the route layer
+    builds from the caller's principal (see ``openkb.permissions``); kept as
+    a plain callback here so this module does not depend on the auth stack.
+
     Returns a dict whose ``status`` is one of ``not_found``, ``multiple``,
-    ``dry_run``, ``removed``, ``partial``.
+    ``forbidden``, ``dry_run``, ``removed``, ``partial``.
     """
     from openkb.state import HashRegistry
 
     openkb_dir = kb_dir / ".openkb"
-    registry = HashRegistry(openkb_dir / "hashes.json")
     with kb_ingest_lock(openkb_dir):
+        registry = HashRegistry(openkb_dir / "hashes.json")
         matches = _resolve_doc_identifier(registry, identifier)
         if not matches:
             return {"status": "not_found", "identifier": identifier}
@@ -1868,6 +1955,13 @@ def run_remove_for_api(
             }
 
         file_hash, meta = matches[0]
+        if can_remove is not None and not can_remove(meta):
+            return {
+                "status": "forbidden",
+                "identifier": identifier,
+                "doc_name": meta.get("doc_name"),
+                "message": "You can only remove documents you uploaded.",
+            }
         plan = _build_remove_plan(
             kb_dir,
             file_hash,
@@ -2284,6 +2378,7 @@ async def iter_recompile(
     dry_run: bool = False,
     refresh_schema: bool = False,
     bundle=None,
+    can_recompile: Callable[[dict], bool] | None = None,
 ):
     """Async generator view of ``recompile`` for the REST ``/api/v1/recompile``.
 
@@ -2303,12 +2398,12 @@ async def iter_recompile(
 
     openkb_dir = kb_dir / ".openkb"
     wiki_dir = kb_dir / "wiki"
-    registry = HashRegistry(openkb_dir / "hashes.json")
 
     def _classify(meta: dict) -> str:
         return "long" if _is_long_doc(meta) else "short"
 
     with kb_ingest_lock(openkb_dir):
+        registry = HashRegistry(openkb_dir / "hashes.json")
         # --- validate args ---
         if all_docs and doc_name:
             yield {
@@ -2354,7 +2449,15 @@ async def iter_recompile(
                     ],
                 }
                 return
-            targets = [matches[0][1]]
+            target_meta = matches[0][1]
+            if can_recompile is not None and not can_recompile(target_meta):
+                yield {
+                    "event": "error",
+                    "code": 403,
+                    "message": "You can only recompile documents you uploaded.",
+                }
+                return
+            targets = [target_meta]
 
         total = len(targets)
         yield {"event": "start", "total": total, "all_docs": all_docs}
@@ -2648,7 +2751,7 @@ def watch(ctx):
                     f"Supported: {', '.join(sorted(SUPPORTED_EXTENSIONS))}"
                 )
                 continue
-            add_single_file(fp, kb_dir)
+            add_single_file(fp, kb_dir, uploaded_by="watcher")
 
     click.echo(f"Watching {raw_dir} for new documents. Press Ctrl+C to stop.")
     watch_directory(raw_dir, on_new_files)
@@ -3893,6 +3996,8 @@ def get_kb_list(kb_dir: Path) -> dict[str, Any]:
                 "type": raw_type,
                 "display_type": _display_type(raw_type),
                 "pages": pages if pages not in ("", 0) else None,
+                "uploaded_by": meta.get("uploaded_by"),
+                "uploaded_at": meta.get("uploaded_at"),
             }
         )
 
@@ -4058,8 +4163,10 @@ async def run_lint_report(
     }
 
 
+from openkb.auth_cli import register_user_commands
 from openkb.backup_cli import register_backup_commands
 from openkb.connectors.cli import register_connector_commands
 
 register_connector_commands(cli)
 register_backup_commands(cli)
+register_user_commands(cli)

@@ -21,13 +21,14 @@ def register_connector_commands(cli) -> None:
     def gdrive():
         """Google Drive folder sync."""
 
-    def _kb_dir(ctx) -> Path:
+    def _kb_dir(ctx: click.Context) -> Path:
         from openkb.cli import _find_kb_dir
 
         kb_dir = _find_kb_dir(ctx.obj.get("kb_dir_override") if ctx.obj else None)
         if kb_dir is None:
             click.echo("No knowledge base found. Run `openkb init` first.", err=True)
             ctx.exit(1)
+            raise AssertionError("unreachable: Context.exit() always raises")
         return kb_dir
 
     @gdrive.command("connect-sa")

@@ -25,7 +25,14 @@ from starlette.concurrency import run_in_threadpool
 
 from openkb import _backup_global, config
 from openkb._backup_archive import SECRET_PATHS, ByteBudget, stream_member
-from openkb._backup_global import GLOBAL_SECRETS, SETTINGS, SKILLS, load_settings
+from openkb._backup_global import (
+    ENV_FILE,
+    SECRET_FILES,
+    SETTINGS,
+    SKILLS,
+    USERS_FILE,
+    load_settings,
+)
 from openkb.backup import _check_digest, _linked
 from openkb.backup_bundle import _registry_paths, list_backup_kbs
 from openkb.connectors.sync_service import SyncInProgressError
@@ -349,11 +356,11 @@ def kb_has_secrets(kb_dir: Path) -> bool:
 
 
 def global_has_secrets() -> bool:
-    return (config.GLOBAL_CONFIG_DIR / ".env").is_file()
+    return any((config.GLOBAL_CONFIG_DIR / name).is_file() for name in SECRET_FILES)
 
 
 def bundle_global_summary(archive: Path, manifest: dict) -> dict:
-    """``{settings_keys, has_env, skills}`` for a bundle's global section.
+    """Public summary of the bundle's global section.
 
     ``global.yaml`` is plaintext configuration (not a credential): reporting
     its top-level KEYS is safe, but this never reads the encrypted
@@ -379,4 +386,10 @@ def bundle_global_summary(archive: Path, manifest: dict) -> dict:
             settings_keys = sorted(
                 load_settings(out.getvalue()).keys() - _backup_global.MACHINE_KEYS
             )
-    return {"settings_keys": settings_keys, "has_env": GLOBAL_SECRETS in files, "skills": skills}
+    names = _backup_global.manifest_secret_files(section)
+    return {
+        "settings_keys": settings_keys,
+        "has_env": ENV_FILE in names,
+        "has_users": USERS_FILE in names,
+        "skills": skills,
+    }

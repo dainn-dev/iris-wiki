@@ -4,6 +4,7 @@
     "general": "Chung",
     "conn": "Nguồn dữ liệu",
     "backup": "Sao lưu & khôi phục",
+    "users": "Người dùng",
     "about": "Giới thiệu"
   },
   "savedToast": "Đã lưu mặc định toàn cục",
@@ -29,6 +30,21 @@
     "desc": "Thông tin xác thực API mặc định toàn cục (được ghi vào ~/.config/openkb/.env; .env của riêng KB và biến môi trường có quyền ưu tiên)",
     "clearPending": "Đánh dấu để xóa; có hiệu lực khi lưu",
     "undoClear": "Hoàn tác"
+  },
+  "chatgpt": {
+    "title": "Gói đăng ký ChatGPT",
+    "desc": "Đăng nhập bằng tài khoản ChatGPT qua mã thiết bị để dùng các mô hình chatgpt/* trên máy chủ này mà không cần API key. Để trống LLM_BASE_URL khi dùng mô hình chatgpt/*.",
+    "connected": "Đã kết nối trên máy chủ này",
+    "notConnected": "Chưa kết nối",
+    "connect": "Kết nối ChatGPT",
+    "reconnect": "Kết nối lại",
+    "busyHint": "Quản trị viên khác đang kết nối ChatGPT.",
+    "busyToast": "Quản trị viên khác đang kết nối ChatGPT. Thử lại sau giây lát.",
+    "promptIntro": "Mở ChatGPT và nhập mã một lần này:",
+    "openVerify": "Mở trang xác minh ChatGPT",
+    "waiting": "Đang chờ xác nhận từ ChatGPT…",
+    "connectedToast": "Đã kết nối ChatGPT",
+    "pollError": "Không thể kiểm tra đăng nhập ChatGPT: {{error}}"
   },
   "general": {
     "langDesc": "Ngôn ngữ đầu ra được viết vào lời nhắc biên dịch, vd. en / Tiếng Việt / 日本語",

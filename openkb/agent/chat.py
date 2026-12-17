@@ -908,6 +908,8 @@ def build_chat_session_agent(
     kb_dir: Path,
     session: ChatSession,
     bundle: "LlmCredentialBundle | None" = None,
+    *,
+    read_only: bool = False,
 ) -> Any:
     """Build the write- and skill-capable agent for one chat session (REST ``/chat``).
 
@@ -921,6 +923,16 @@ def build_chat_session_agent(
     config = resolve_effective_config(kb_dir)[0]
     language = session.language or config.get("language", "en")
     images_enabled = bool(config.get("images_enabled", True))
+    if read_only:
+        from openkb.agent.query import build_query_agent
+
+        return build_query_agent(
+            str(kb_dir / "wiki"),
+            session.model,
+            language=language,
+            bundle=bundle,
+            images_enabled=images_enabled,
+        )
     return build_chat_agent(
         kb_dir,
         session.model,

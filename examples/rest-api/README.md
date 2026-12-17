@@ -25,7 +25,7 @@ Optional environment variables:
 
 > **From a source checkout?** The built bundle (`openkb/web/`) is git-ignored, so an editable install (`pip install -e ".[web]"`) has no UI until you build it once: `cd frontend && npm install && npm run build` (outputs to `openkb/web/`). Or run the Vite dev server with `npm run dev` (it proxies `/api` to a running `openkb-web`). Without the bundle, `openkb-web` serves only the REST API under `/api/v1` and `/` returns a 404.
 
-Open `http://127.0.0.1:7566/` in your browser. With no `OPENKB_API_TOKEN` set it connects to the local API immediately — no prompt. (If a token is configured, a **Connection** dialog asks for it once and caches it in the browser; you can also open it manually to point the UI at a remote API base.) The Workbench then provides:
+Open `http://127.0.0.1:7566/` in your browser. If accounts are configured, sign in with your allowed email. If only `OPENKB_API_TOKEN` is configured, enter it in the **Connection** dialog. With neither configured, the Workbench opens without a sign-in prompt. The Workbench then provides:
 
 - **Overview** — index/concept/summary/report stat cards, clickable concept chips, recent documents, and last-compile/lint activity.
 - **Documents** — drag-and-drop multi-file upload with per-file SSE progress, hash table, and delete with confirmation.
@@ -58,23 +58,49 @@ $env:OPENKB_KB_ROOT="D:\project\OpenKB\kbs"
 
 ### Authentication and common behavior
 
-Auth is **opt-in**, controlled by the `OPENKB_API_TOKEN` server environment
-variable:
+Auth is **opt-in**. `GET /api/v1/auth/status` reports the current mode:
 
-- **Unset (default)** — the API is unauthenticated. This is the local-first
-  default, so `openkb-web` and the Workbench work with no configuration.
-- **Set** — every request must carry the token, and the Workbench prompts for
-  it once (cached in the browser):
+- **Open**: no users and no `OPENKB_API_TOKEN`. Protected routes run as a local admin.
+- **Token**: no users and `OPENKB_API_TOKEN` is set. Send `Authorization: Bearer <OPENKB_API_TOKEN>`.
+- **Users**: at least one user is configured. Send `Authorization: Bearer <session>`
+  after signing in. A configured `OPENKB_API_TOKEN` still works as an admin credential.
 
-  ```text
-  Authorization: Bearer <OPENKB_API_TOKEN>
-  ```
+On the server, run `openkb user add admin@example.com --role admin` or set
+`OPENKB_ADMIN_EMAILS` to a comma-separated list of administrator emails. In
+open mode you can also create the first admin with `POST /api/v1/admin/users`
+using `{"email":"admin@example.com","role":"admin"}`. **Creating the first user
+immediately switches to users mode. Sign in as that email and choose a password
+before continuing.** In the Workbench, enter that email on the sign-in screen
+and follow the prompt to choose a password. Once signed in, add allowed emails
+and assign roles under **Settings → Users**. API clients can use
+`/api/v1/auth/start`, `/api/v1/auth/set-password`, and `/api/v1/auth/login`.
 
-  A missing or wrong token is rejected with `401`.
+**First sign-in does not verify email ownership.** The first person to set the
+password for a pending address claims it. Add users when they are ready to sign
+in, on a trusted network, and review pending vs. active users. If an account is
+claimed incorrectly, an admin can reset its password and revoke its sessions
+from **Settings → Users** or with `openkb user reset-password EMAIL`.
 
-> **Exposing the server?** Always set `OPENKB_API_TOKEN` when binding to a
-> non-loopback host (e.g. `--host 0.0.0.0`) — otherwise the API, and every KB
-> it can reach, is world-open. `openkb-web` prints a warning in that case.
+Roles apply across the installation, not per knowledge base:
+
+| Role | Access |
+| --- | --- |
+| Viewer | Read knowledge bases and use read-only query/chat. |
+| Editor | Viewer access, plus upload documents, remove or recompile own uploads, edit wiki pages, generate outputs, run lint, and manage the watcher. |
+| Admin | Editor access, plus remove any document, recompile all documents, and manage KBs, settings, connectors, backups, and accounts. |
+
+Only admins can remove or recompile documents without an account owner, including
+older uploads and documents ingested by CLI, Drive, or the watcher. Ownership
+follows the normalized account email, including after restore or recreating an
+account with the same email. Uploading identical content does not transfer
+ownership. `/list` reports `uploaded_by`, `uploaded_at` and `can_remove` for each
+document; `/auth/me` reports the current permissions. A denied document removal
+returns `403` in JSON mode or an SSE `error` event with `code: 403` in streaming
+mode. Admins can inspect recent audit events at `GET /api/v1/admin/audit`.
+
+> **Exposing the server?** Configure authentication before binding to a
+> reachable interface (e.g. `--host 0.0.0.0`), and use HTTPS for remote clients.
+> `openkb-web` warns in open mode.
 
 `OPENKB_KB_ROOT` is optional. It controls where REST-created knowledge bases
 are stored. If unset, OpenKB uses `~/.config/openkb/kbs`.
@@ -87,13 +113,14 @@ Common status codes across all endpoints:
 - `200` — success.
 - `400` — invalid request body, unknown `kb`, or a KB that isn't an OpenKB dir
   (missing `.openkb/` or `wiki/`).
-- `401` — missing or wrong bearer token (only when `OPENKB_API_TOKEN` is set).
+- `401` — missing or invalid session token or shared bearer token.
+- `403` — authenticated, but the role or document ownership does not allow the action.
 - `404` — referenced document/watcher not found (remove/recompile/watch-stop).
 - `409` — ambiguous identifier (remove/recompile) with `candidates` in `detail`.
 - `500` — server error.
 
-All JSON endpoints use `Content-Type: application/json`. `/api/v1/add` is the
-only `multipart/form-data` endpoint.
+All JSON endpoints use `Content-Type: application/json`. `/api/v1/add` and
+`/api/v1/restore/upload` accept `multipart/form-data`.
 
 ### Streaming (SSE)
 

@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { CheckCircle2, ChevronDown, ChevronUp, Circle, Loader2, MinusCircle, Square, Trash2, TriangleAlert, X } from "lucide-react"
 import { toast } from "sonner"
-import { getToken } from "@/api/client"
+import { ApiError, getToken } from "@/api/client"
+import { useAuth } from "@/lib/auth-context"
 import { gdriveActiveSyncs, gdriveCancelSync, gdriveSyncEvents } from "@/api/connectors"
 import { GdriveSyncContext } from "@/lib/gdrive-sync-context"
 import { completedFileCount, createSyncProgress, progressFromSnapshot, updateSyncProgress, type SyncFileStatus, type SyncProgress } from "@/lib/gdrive-sync-state"
@@ -19,16 +20,20 @@ function FileStatusIcon({ status }: { status: SyncFileStatus }) {
 
 export default function GdriveSyncProvider({ children }: { children: ReactNode }) {
   const { t } = useTranslation("common")
-  const [progress, setProgress] = useState<SyncProgress | null>(null)
+  const { can } = useAuth()
+  const canSync = can("connectors")
+  const [syncProgress, setProgress] = useState<SyncProgress | null>(null)
+  const progress = canSync ? syncProgress : null
   const [collapsed, setCollapsed] = useState(false)
   const [cancelling, setCancelling] = useState(false)
   const controller = useRef<AbortController | null>(null)
 
-  useEffect(() => () => controller.current?.abort(), [])
+  useEffect(() => () => controller.current?.abort(), [canSync])
 
   // Restore the popup after a page reload: the sync worker keeps running
   // server-side, so poll its snapshot while no live SSE stream owns the state.
   useEffect(() => {
+    if (!canSync) return
     let stopped = false
     const tick = async () => {
       if (stopped || controller.current || !getToken()) return
@@ -43,20 +48,24 @@ export default function GdriveSyncProvider({ children }: { children: ReactNode }
           const mine = syncs.find((s) => s.kb === current.kb)
           return mine ? progressFromSnapshot(mine) : current
         })
-      } catch {
-        // Transient API failure — keep polling on the next tick.
+      } catch (error) {
+        // A transient failure can recover; denied permissions cannot.
+        if (error instanceof ApiError && error.status === 403) {
+          stopped = true
+          clearInterval(id)
+        }
       }
     }
-    void tick()
     const id = setInterval(() => void tick(), 1500)
+    void tick()
     return () => {
       stopped = true
       clearInterval(id)
     }
-  }, [])
+  }, [canSync])
 
   const startSync = useCallback(async (kb: string) => {
-    if (controller.current) return
+    if (!canSync || controller.current) return
     const request = new AbortController()
     controller.current = request
     setCancelling(false)
@@ -80,18 +89,20 @@ export default function GdriveSyncProvider({ children }: { children: ReactNode }
     } finally {
       controller.current = null
     }
-  }, [t])
+  }, [canSync, t])
 
   const stopSync = useCallback(async () => {
-    if (!progress || cancelling) return
+    if (!canSync || !progress || cancelling) return
     setCancelling(true)
     try {
       await gdriveCancelSync(progress.kb)
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : t("connector.gdrive.errorToast"))
+      if (!(error instanceof ApiError && error.status === 403)) {
+        toast.error(error instanceof Error ? error.message : t("connector.gdrive.errorToast"))
+      }
       setCancelling(false)
     }
-  }, [progress, cancelling, t])
+  }, [canSync, progress, cancelling, t])
 
   const running = progress !== null && !["complete", "error", "cancelled"].includes(progress.phase)
   const completed = progress ? completedFileCount(progress) : 0

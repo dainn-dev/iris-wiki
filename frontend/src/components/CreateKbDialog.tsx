@@ -5,6 +5,7 @@ import * as Dialog from '@radix-ui/react-dialog'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { ChevronDown, Loader2, Plus } from 'lucide-react'
 import { createKb, listKbs } from '@/api/kb'
+import { useAuth } from '@/lib/auth-context'
 import { cn } from '@/lib/utils'
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
@@ -21,6 +22,9 @@ const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 export default function CreateKbDialog({ children }: { children: ReactNode }) {
   const { t } = useTranslation(['kbList', 'common'])
   const navigate = useNavigate()
+  const { can } = useAuth()
+  const canCreate = can('kb.create')
+  const canRead = can('kb.read')
   const reduce = useReducedMotion()
 
   const [open, setOpen] = useState(false)
@@ -39,19 +43,19 @@ export default function CreateKbDialog({ children }: { children: ReactNode }) {
   // clean and a Radix-initiated close (Escape / scrim) can't strand an error.
   // On open we (re)fetch the KB root so the preview reflects the current root.
   const onOpenChange = useCallback((next: boolean) => {
-    if (submitting) return
+    if (!canCreate || submitting) return
     setOpen(next)
     setName('')
     setError(null)
     setCustomPath('')
     setShowAdvanced(false)
-    if (next) {
+    if (next && canRead) {
       setRoot(null)
       listKbs()
         .then((r) => setRoot(r.root))
         .catch(() => setRoot(null))
     }
-  }, [submitting])
+  }, [canCreate, canRead, submitting])
 
   const trimmed = name.trim()
   const customTrimmed = customPath.trim()
@@ -61,7 +65,7 @@ export default function CreateKbDialog({ children }: { children: ReactNode }) {
   const previewPath = customTrimmed || (root ? `${root}/${trimmed || '…'}` : '')
 
   const submit = useCallback(async () => {
-    if (!trimmed || submitting) return
+    if (!canCreate || !trimmed || submitting) return
     setSubmitting(true)
     setError(null)
     try {
@@ -76,12 +80,14 @@ export default function CreateKbDialog({ children }: { children: ReactNode }) {
       setName('')
       setCustomPath('')
       setShowAdvanced(false)
-      navigate(`/kb/${encodeURIComponent(trimmed)}`)
+      if (canRead) navigate(`/kb/${encodeURIComponent(trimmed)}`)
     } catch (e) {
       setError(errMsg(e))
       setSubmitting(false)
     }
-  }, [trimmed, customPath, submitting, navigate])
+  }, [canCreate, canRead, trimmed, customPath, submitting, navigate])
+
+  if (!canCreate) return null
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>

@@ -549,9 +549,12 @@ def test_add_endpoint_uploads_and_adds_single_file(monkeypatch, kb_dir):
 
     calls = []
 
-    def fake_add(path, target_kb, **kwargs):
-        calls.append((path, target_kb))
-        return AddFileResult(path.name, str(path), "added", f"{path.name} added to knowledge base.")
+    def fake_add(path, target_kb, *, upload_path, **kwargs):
+        calls.append((upload_path, target_kb))
+        upload_path.write_bytes(path.read_bytes())
+        return AddFileResult(
+            path.name, str(upload_path), "added", f"{path.name} added to knowledge base."
+        )
 
     monkeypatch.setattr("openkb.add_service._add_for_api", fake_add)
 
@@ -581,11 +584,16 @@ def test_add_endpoint_runs_real_add_helper_outside_event_loop(monkeypatch, kb_di
 
     from openkb.converter import ConvertResult
 
-    def fake_convert(path, target_kb, *, staging_dir=None):
+    def fake_convert(path, target_kb, *, staging_dir=None, upload_path=None):
         assert target_kb == kb_dir
+        assert path.is_relative_to(kb_dir / ".openkb" / "staging")
+        out_root = staging_dir if staging_dir is not None else target_kb
+        raw_path = out_root / "raw" / (upload_path.name if upload_path is not None else path.name)
+        raw_path.parent.mkdir(parents=True, exist_ok=True)
+        raw_path.write_bytes(path.read_bytes())
         return ConvertResult(
-            raw_path=path,
-            source_path=target_kb / "wiki" / "sources" / path.name,
+            raw_path=raw_path,
+            source_path=out_root / "wiki" / "sources" / raw_path.name,
             is_long_doc=False,
             file_hash="abc123",
         )
@@ -620,8 +628,8 @@ def test_add_endpoint_uploads_and_adds_multiple_files(monkeypatch, kb_dir):
 
     calls = []
 
-    def fake_add(path, target_kb, **kwargs):
-        calls.append((path, target_kb))
+    def fake_add(path, target_kb, *, upload_path, **kwargs):
+        calls.append((upload_path, target_kb))
         if path.name == "notes.txt":
             return AddFileResult(
                 path.name,
@@ -629,9 +637,10 @@ def test_add_endpoint_uploads_and_adds_multiple_files(monkeypatch, kb_dir):
                 "skipped",
                 "Already in knowledge base: notes.txt",
             )
+        upload_path.write_bytes(path.read_bytes())
         return AddFileResult(
             path.name,
-            str(path),
+            str(upload_path),
             "added",
             f"{path.name} added to knowledge base.",
         )
@@ -683,8 +692,11 @@ def test_add_endpoint_uses_unique_raw_filename(monkeypatch, kb_dir):
 
     from openkb.cli import AddFileResult
 
-    def fake_add(path, target_kb, **kwargs):
-        return AddFileResult(path.name, str(path), "added", f"{path.name} added to knowledge base.")
+    def fake_add(path, target_kb, *, upload_path, **kwargs):
+        upload_path.write_bytes(path.read_bytes())
+        return AddFileResult(
+            path.name, str(upload_path), "added", f"{path.name} added to knowledge base."
+        )
 
     monkeypatch.setattr("openkb.add_service._add_for_api", fake_add)
 
@@ -708,11 +720,13 @@ def test_add_endpoint_removes_skipped_upload(monkeypatch, kb_dir):
 
     from openkb.cli import AddFileResult
 
-    skipped_path = None
+    staged_path = None
+    planned_path = None
 
-    def fake_add(path, target_kb, **kwargs):
-        nonlocal skipped_path
-        skipped_path = path
+    def fake_add(path, target_kb, *, upload_path, **kwargs):
+        nonlocal staged_path, planned_path
+        staged_path = path
+        planned_path = upload_path
         return AddFileResult(path.name, None, "skipped", "Already in knowledge base: paper.md")
 
     monkeypatch.setattr("openkb.add_service._add_for_api", fake_add)
@@ -725,8 +739,9 @@ def test_add_endpoint_removes_skipped_upload(monkeypatch, kb_dir):
     )
 
     assert response.status_code == 200
-    assert skipped_path == kb_dir / "raw" / "paper.md"
-    assert not skipped_path.exists()
+    assert planned_path == kb_dir / "raw" / "paper.md"
+    assert not planned_path.exists()
+    assert staged_path is not None and not staged_path.exists()
     assert response.json()["files"][0] == {
         "original_name": "paper.md",
         "saved_path": None,
@@ -742,8 +757,10 @@ def test_add_endpoint_streams_events(monkeypatch, kb_dir):
 
     from openkb.cli import AddFileResult
 
-    def fake_add(path, target_kb, **kwargs):
-        return AddFileResult(path.name, str(path), "added", f"{path.name} added to knowledge base.")
+    def fake_add(path, target_kb, *, upload_path, **kwargs):
+        return AddFileResult(
+            path.name, str(upload_path), "added", f"{path.name} added to knowledge base."
+        )
 
     monkeypatch.setattr("openkb.add_service._add_for_api", fake_add)
 
@@ -877,6 +894,9 @@ def test_list_endpoint_returns_structured_inventory(monkeypatch, kb_dir):
             "type": "pdf",
             "display_type": "short",
             "pages": 12,
+            "uploaded_by": None,
+            "uploaded_at": None,
+            "can_remove": True,
         },
         {
             "hash": "def456",
@@ -884,6 +904,9 @@ def test_list_endpoint_returns_structured_inventory(monkeypatch, kb_dir):
             "type": "md",
             "display_type": "short",
             "pages": None,
+            "uploaded_by": None,
+            "uploaded_at": None,
+            "can_remove": True,
         },
     ]
     assert payload["summaries"] == ["paper"]
@@ -1160,7 +1183,8 @@ def test_remove_dry_run_returns_plan(monkeypatch, kb_dir):
 
     captured = {}
 
-    def fake(kb_dir, identifier, *, keep_raw, keep_empty, dry_run):
+    def fake(kb_dir, identifier, *, keep_raw, keep_empty, dry_run, can_remove):
+        assert can_remove({})  # shared-token admin can remove a legacy document
         captured["dry_run"] = dry_run
         captured["keep_raw"] = keep_raw
         return {
@@ -1191,7 +1215,8 @@ def test_remove_passes_keep_empty(monkeypatch, kb_dir):
 
     captured = {}
 
-    def fake(kb_dir, identifier, *, keep_raw, keep_empty, dry_run):
+    def fake(kb_dir, identifier, *, keep_raw, keep_empty, dry_run, can_remove):
+        assert can_remove({})
         captured["keep_empty"] = keep_empty
         return {"status": "removed", "name": "p", "doc_name": "p", "actions": []}
 
@@ -2399,6 +2424,11 @@ def test_kb_config_patch_unknown_field_is_400(monkeypatch, kb_dir):
 
 
 def test_kb_config_patch_clears_api_key_on_explicit_null(monkeypatch, kb_dir):
+    # After clearing the KB's key, has_api_key still reflects process and global fallbacks.
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    global_dir = kb_dir / "isolated-global"
+    monkeypatch.setattr("openkb.config.GLOBAL_CONFIG_DIR", global_dir)
+    monkeypatch.setattr("openkb.config.GLOBAL_CONFIG_PATH", global_dir / "global.yaml")
     client = _client(monkeypatch)
     kb = _use_named_kb(monkeypatch, kb_dir)
     (kb_dir / ".env").write_text("LLM_API_KEY=secret123\n", encoding="utf-8")
@@ -2525,6 +2555,10 @@ def test_kb_config_patch_clears_export_prefixed_api_key(monkeypatch, kb_dir):
     so ``pop("LLM_API_KEY")`` matches; otherwise the key would survive under
     ``"export LLM_API_KEY"`` while python-dotenv (which strips ``export``) keeps
     reading it back as a live credential."""
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    global_dir = kb_dir / "isolated-global"
+    monkeypatch.setattr("openkb.config.GLOBAL_CONFIG_DIR", global_dir)
+    monkeypatch.setattr("openkb.config.GLOBAL_CONFIG_PATH", global_dir / "global.yaml")
     client = _client(monkeypatch)
     kb = _use_named_kb(monkeypatch, kb_dir)
     (kb_dir / ".env").write_text("export LLM_API_KEY=secret123\n", encoding="utf-8")
@@ -2902,6 +2936,8 @@ def test_global_config_get_reports_credentials_without_leaking_key(monkeypatch, 
 
 
 def test_global_config_patch_writes_api_key_to_global_env_0600(monkeypatch, tmp_path):
+    import os
+
     monkeypatch.setattr("openkb.config.GLOBAL_CONFIG_PATH", tmp_path / "global.yaml")
     monkeypatch.setattr("openkb.config.GLOBAL_CONFIG_DIR", tmp_path)
     client = _client(monkeypatch)
@@ -2915,8 +2951,9 @@ def test_global_config_patch_writes_api_key_to_global_env_0600(monkeypatch, tmp_
 
     env_path = tmp_path / ".env"
     assert "LLM_API_KEY=sk-global" in env_path.read_text(encoding="utf-8")
-    # The credential file must never be world-readable.
-    assert (env_path.stat().st_mode & 0o777) == 0o600
+    # Windows st_mode does not represent POSIX owner/group/other permissions.
+    if os.name != "nt":
+        assert (env_path.stat().st_mode & 0o777) == 0o600
 
     follow_up = client.get("/api/v1/config", headers=_auth())
     assert follow_up.json()["has_api_key"] is True

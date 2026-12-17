@@ -16,6 +16,30 @@ def _reset_extra_headers():
 
 
 @pytest.fixture
+def auth_config(tmp_path, monkeypatch):
+    """Isolate auth's installation state and environment, including on Windows."""
+    from openkb import config
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("OPENKB_KB_ROOT", str(tmp_path / "kbs"))
+    for var in (
+        "OPENKB_API_TOKEN",
+        "OPENKB_ADMIN_EMAILS",
+        "OPENKB_SESSION_TTL_HOURS",
+        "OPENKB_DIR",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    cfg = home / ".config" / "openkb"
+    monkeypatch.setattr(config, "GLOBAL_CONFIG_DIR", cfg)
+    monkeypatch.setattr(config, "GLOBAL_CONFIG_PATH", cfg / "global.yaml")
+    return cfg
+
+
+@pytest.fixture
 def kb_dir(tmp_path):
     """Create a minimal knowledge base directory structure for testing."""
     # Raw documents

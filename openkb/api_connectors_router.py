@@ -17,7 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
-from openkb.api_helpers import _resolve_kb, _sse, require_bearer_token
+from openkb.api_helpers import _resolve_kb, _sse
 from openkb.api_models import (
     GdriveActiveSyncsResponse,
     GdriveConnectRequest,
@@ -31,6 +31,7 @@ from openkb.api_models import (
     GdriveSyncCancelResponse,
     GdriveSyncResult,
 )
+from openkb.auth import Principal
 from openkb.connectors.gdrive import (
     GdriveError,
     GdriveUnavailableError,
@@ -57,6 +58,7 @@ from openkb.connectors.sync_service import (
     enable_folder,
     pause_connector,
 )
+from openkb.permissions import require_permission
 
 connectors_router = APIRouter()
 
@@ -89,7 +91,7 @@ def _request_base(request: Request) -> str:
 async def gdrive_status(
     request: Request,
     kb: str = Query(...),
-    _: None = Depends(require_bearer_token),
+    _: Principal = Depends(require_permission("kb.read")),
 ) -> GdriveStatusResponse:
     kb_dir = _resolve_kb(kb)
     return _status_payload(kb, kb_dir, _gdrive_registry(request))
@@ -102,7 +104,7 @@ async def gdrive_status(
 async def gdrive_oauth_start(
     request: Request,
     kb: str = Query(...),
-    _: None = Depends(require_bearer_token),
+    _: Principal = Depends(require_permission("connectors")),
 ) -> GdriveOAuthStartResponse:
     _resolve_kb(kb)
     try:
@@ -147,7 +149,7 @@ async def gdrive_oauth_callback(
 async def gdrive_connect(
     request: Request,
     body: GdriveConnectRequest,
-    _: None = Depends(require_bearer_token),
+    _: Principal = Depends(require_permission("connectors")),
 ) -> GdriveStatusResponse:
     kb_dir = _resolve_kb(body.kb)
     registry = _gdrive_registry(request)
@@ -175,7 +177,7 @@ async def gdrive_connect(
 async def gdrive_folders(
     kb: str = Query(...),
     parent: str = Query(default="root"),
-    _: None = Depends(require_bearer_token),
+    _: Principal = Depends(require_permission("connectors")),
 ) -> GdriveFolderListResponse:
     kb_dir = _resolve_kb(kb)
     try:
@@ -193,7 +195,7 @@ async def gdrive_folders(
 async def gdrive_set_folder(
     request: Request,
     body: GdriveFolderRequest,
-    _: None = Depends(require_bearer_token),
+    _: Principal = Depends(require_permission("connectors")),
 ) -> GdriveStatusResponse:
     kb_dir = _resolve_kb(body.kb)
     registry = _gdrive_registry(request)
@@ -281,7 +283,7 @@ async def gdrive_sync_now(
     request: Request,
     body: GdriveKbRequest,
     stream: bool = Query(default=False),
-    _: None = Depends(require_bearer_token),
+    _: Principal = Depends(require_permission("connectors")),
 ) -> Any:
     kb_dir = _resolve_kb(body.kb)
     registry = _gdrive_registry(request)
@@ -306,7 +308,7 @@ async def gdrive_sync_now(
 )
 async def gdrive_sync_active(
     request: Request,
-    _: None = Depends(require_bearer_token),
+    _: Principal = Depends(require_permission("connectors")),
 ) -> GdriveActiveSyncsResponse:
     """Snapshots of manual syncs (running + finished) for popup restore."""
     return GdriveActiveSyncsResponse(syncs=_gdrive_registry(request).sync_progress())
@@ -319,7 +321,7 @@ async def gdrive_sync_active(
 async def gdrive_sync_cancel(
     body: GdriveKbRequest,
     request: Request,
-    _: None = Depends(require_bearer_token),
+    _: Principal = Depends(require_permission("connectors")),
 ) -> GdriveSyncCancelResponse:
     """Cooperatively cancel an in-flight manual sync (between files)."""
     if not _gdrive_registry(request).cancel_sync(body.kb):
@@ -331,7 +333,7 @@ async def gdrive_sync_cancel(
 async def gdrive_sync_stop(
     request: Request,
     body: GdriveKbRequest,
-    _: None = Depends(require_bearer_token),
+    _: Principal = Depends(require_permission("connectors")),
 ) -> GdriveStatusResponse:
     kb_dir = _resolve_kb(body.kb)
     registry = _gdrive_registry(request)
@@ -346,7 +348,7 @@ async def gdrive_sync_stop(
 async def gdrive_disconnect(
     request: Request,
     body: GdriveKbRequest,
-    _: None = Depends(require_bearer_token),
+    _: Principal = Depends(require_permission("connectors")),
 ) -> GdriveDisconnectResponse:
     kb_dir = _resolve_kb(body.kb)
     registry = _gdrive_registry(request)

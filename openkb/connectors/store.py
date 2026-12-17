@@ -175,11 +175,11 @@ def _merge_env(env_path: Path, updates: dict[str, str | None]) -> None:
                 continue
             key, _eq, value = line.partition("=")
             env_lines[key.strip()] = value
-    for key, value in updates.items():
-        if value is None:
+    for key, new_value in updates.items():
+        if new_value is None:
             env_lines.pop(key, None)
         else:
-            env_lines[key] = value
+            env_lines[key] = new_value
     _ensure_private_file(env_path)
     atomic_write_text(env_path, "".join(f"{k}={v}\n" for k, v in env_lines.items()))
     _chmod_private(env_path)

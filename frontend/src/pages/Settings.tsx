@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Cpu, FolderCog, Cloud, Info, Loader2, Save, KeyRound, Trash2, Archive } from 'lucide-react'
+import { Cpu, FolderCog, Cloud, Info, Loader2, Save, KeyRound, Trash2, Archive, UsersRound } from 'lucide-react'
 import { toast } from 'sonner'
 import { getGlobalConfig, patchGlobalConfig, type CustomModel, type GlobalConfig, type GlobalConfigPatch } from '@/api/config'
 import { listKbs, type KbSummary } from '@/api/kb'
 import ConnectorCards from '@/components/ConnectorCards'
 import GdriveConnectorPanel from '@/components/GdriveConnectorPanel'
+import ChatGPTConnect from '@/components/ChatGPTConnect'
 import AboutTab from '@/components/AboutTab'
 import EntityTypesEditor from '@/components/EntityTypesEditor'
 import InstallationBackupSection from '@/components/InstallationBackupSection'
+import UsersSection from '@/components/UsersSection'
+import { useAuth, type Permission } from '@/lib/auth-context'
 import { Switch } from '@/components/ui/switch'
 import { cn } from '@/lib/utils'
 import { UnLanguageDatalist, UN_LANG_LIST_ID } from '@/components/UnLanguageDatalist'
@@ -20,12 +23,13 @@ const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 // Labels resolve at render time via `t(\`settings:tabs.${id}\`)`; `id` is code.
 const subtabs = [
-  { id: 'model', icon: Cpu },
-  { id: 'general', icon: FolderCog },
-  { id: 'conn', icon: Cloud },
-  { id: 'backup', icon: Archive },
+  { id: 'model', icon: Cpu, permission: 'settings' },
+  { id: 'general', icon: FolderCog, permission: 'settings' },
+  { id: 'conn', icon: Cloud, permission: 'connectors' },
+  { id: 'backup', icon: Archive, permission: 'backup' },
+  { id: 'users', icon: UsersRound, permission: 'users.manage' },
   { id: 'about', icon: Info },
-] as const
+] satisfies ReadonlyArray<{ id: string; icon: typeof Cpu; permission?: Permission }>
 
 const inputCls =
   'mt-1.5 w-full h-9 rounded-md border border-input bg-transparent px-3 text-[13px] font-mono2 outline-none focus-visible:ring-2 focus-visible:ring-ring focus:border-accent-brand'
@@ -34,7 +38,7 @@ export default function Settings() {
   // 'kbSettings' is pulled in to REUSE the per-KB gear's credential copy
   // (keyPlaceholder*/keyHint*/clear/basePlaceholder) for consistent copy.
   const { t } = useTranslation(['settings', 'common', 'kbSettings'])
-  const [tab, setTab] = useState<string>('model')
+  const [selectedTab, setTab] = useState<string>('model')
 
   // Last-fetched baseline. The editable form fields below are diffed against
   // this to build a minimal merge-patch on save.
@@ -85,10 +89,19 @@ export default function Settings() {
     setCustomModels(c.custom_models ?? [])
   }, [])
 
+
+  const { can, role, mode } = useAuth()
+  const tabs = subtabs.filter(({ permission }) => !permission || can(permission))
+  const tab = tabs.some(({ id }) => id === selectedTab) ? selectedTab : tabs[0]?.id
+  const canSettings = can('settings')
+  const canConnectors = can('connectors')
+  const canChatGPT = role === 'admin' && mode !== 'open'
+
   const [restoreRevision, setRestoreRevision] = useState(0)
 
   // Fetch the global defaults on mount and after an installation restore.
   useEffect(() => {
+    if (!canSettings) return
     let cancelled = false
     setLoading(true)
     setLoadError(null)
@@ -99,9 +112,10 @@ export default function Settings() {
     return () => {
       cancelled = true
     }
-  }, [applyConfig, restoreRevision])
+  }, [applyConfig, restoreRevision, canSettings])
 
   useEffect(() => {
+    if (!canConnectors) return
     let cancelled = false
     listKbs()
       .then((r) => {
@@ -121,7 +135,7 @@ export default function Settings() {
     return () => {
       cancelled = true
     }
-  }, [restoreRevision])
+  }, [restoreRevision, canConnectors])
 
   /**
    * Diff the form against the baseline into a minimal merge-patch. The three
@@ -221,8 +235,8 @@ export default function Settings() {
         <h1 className="text-[22px] font-extrabold tracking-tight text-foreground anim-fade-up">{t('common:nav.settings')}</h1>
 
         {/* 子页签 */}
-        <div className="mt-5 flex gap-1.5 anim-fade-up anim-d1">
-          {subtabs.map((st) => (
+        <div className="mt-5 flex flex-wrap gap-1.5 anim-fade-up anim-d1">
+          {tabs.map((st) => (
             <button
               key={st.id}
               onClick={() => setTab(st.id)}
@@ -237,7 +251,7 @@ export default function Settings() {
           ))}
         </div>
 
-        {loadError && (
+        {canSettings && loadError && (
           <div className="mt-4 rounded-lg bg-red-50 dark:bg-red-500/10 border border-red-200/70 dark:border-red-500/25 px-3 py-2 text-[12.5px] text-red-600 dark:text-red-400">
             {t('common:configLoadError', { error: loadError })}
           </div>
@@ -311,6 +325,8 @@ export default function Settings() {
               disabled={loading || !config}
               onChange={setCustomModels}
             />
+
+            {canChatGPT && <ChatGPTConnect />}
 
             {/* 全局默认凭证（写入 ~/.config/openkb/.env） */}
             <div className="anim-fade-up anim-d1 rounded-2xl border border-[hsl(var(--glass-border))] glass-2 p-5">
@@ -475,6 +491,7 @@ export default function Settings() {
         )}
 
         {/* ---------- 关于 ---------- */}
+        {tab === 'users' && <UsersSection />}
         {tab === 'about' && <AboutTab />}
       </div>
     </div>

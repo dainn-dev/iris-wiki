@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from pathlib import PurePath
 from unittest.mock import MagicMock, patch
 
 from openkb.converter import convert_document, get_pdf_page_count
@@ -208,13 +209,17 @@ class TestRegistryPath:
         p = kb_dir / "raw" / "sub" / "doc.md"
         assert _registry_path(p, kb_dir) == "raw/sub/doc.md"
 
-    def test_outside_kb_is_absolute_posix(self, kb_dir, tmp_path_factory):
+    def test_outside_kb_is_absolute_with_forward_slashes(self, kb_dir, tmp_path_factory):
         from openkb.converter import _registry_path
 
         outside = tmp_path_factory.mktemp("elsewhere") / "doc.md"
         result = _registry_path(outside, kb_dir)
         assert result == outside.resolve().as_posix()
-        assert result.startswith("/")
+        # Forward slashes only, and absolute — but "absolute" looks like
+        # "/..." on POSIX and "C:/..." on Windows, so check via PurePath
+        # rather than assuming a leading "/".
+        assert "\\" not in result
+        assert PurePath(result).is_absolute()
 
 
 # ---------------------------------------------------------------------------

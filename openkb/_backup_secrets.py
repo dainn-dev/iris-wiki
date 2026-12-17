@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from openkb._backup_archive import BackupError, BackupPassphraseInvalid
@@ -62,7 +63,7 @@ def encrypt_secrets(
 
 
 def decrypt_secrets(
-    entry: bytes, passphrase: str, kb_name: str, format_version: int, paths: list[str]
+    entry: bytes, passphrase: str, kb_name: str, format_version: int, paths: Iterable[str]
 ) -> dict[str, SecretFile]:
     from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -96,7 +97,7 @@ def decrypt_secrets(
 
     try:
         raw = json.loads(plaintext)
-        if not isinstance(raw, dict) or raw.keys() != set(paths):
+        if not isinstance(raw, dict) or not raw or raw.keys() != set(paths):
             raise ValueError
         result = {}
         for path, file in raw.items():

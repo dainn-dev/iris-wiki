@@ -41,6 +41,8 @@ def machine(tmp_path, monkeypatch):
         monkeypatch.setenv("HOME", str(home))
         monkeypatch.setenv("USERPROFILE", str(home))  # pathlib on Windows
         monkeypatch.delenv("OPENKB_DIR", raising=False)
+        monkeypatch.delenv("OPENKB_ADMIN_EMAILS", raising=False)
+        monkeypatch.delenv("OPENKB_API_TOKEN", raising=False)
         monkeypatch.delenv("OPENKB_KB_ROOT", raising=False)
         cfg = home / ".config" / "openkb"
         monkeypatch.setattr(config, "GLOBAL_CONFIG_DIR", cfg)
@@ -375,3 +377,116 @@ def test_cli_bundle_passphrase_prompt_and_verify(machine, tmp_path):
     output = runner.invoke(cli, ["restore", str(archive)], input=f"{PASSWORD}\n")
     assert output.exit_code == 0, output.output
     assert "Global .env keys restored: KEY" in output.stdout
+
+
+def test_users_backup_migration_round_trip(machine, tmp_path):
+    from openkb import auth_store
+
+    _make_kb(config.kb_root_dir() / "alpha")
+    admin_pw = "backup-admin-secret-pw"
+    editor_pw = "backup-editor-secret-pw"
+    auth_store.create_user("admin@example.com", "admin", actor="cli")
+    source_admin = auth_store.set_password("admin@example.com", admin_pw)
+    auth_store.create_user("editor@example.com", "editor", actor="admin@example.com")
+    auth_store.create_user("pending@example.com", "viewer", actor="admin@example.com")
+    source_digest = auth_store.session_digest(source_admin.token)
+    auth_store.set_password("editor@example.com", editor_pw)
+    assert source_digest is not None and auth_store.resolve_session(source_digest) is not None
+
+    archive = tmp_path / "accounts-only.okb.zip"
+    with pytest.raises(BackupPassphraseRequired):
+        bundle.create_full_backup(archive)
+    assert not archive.exists()
+    manifest = bundle.create_full_backup(archive, passphrase=PASSWORD)
+    assert manifest["includes_secrets"] is True
+    assert manifest["global"]["secret_files"] == ["users.yaml"]
+    raw = archive.read_bytes()
+    assert b"admin@example.com" not in raw and admin_pw.encode() not in raw
+
+    # Destination already has its own account & active session: default keeps it.
+    machine("destination")
+    dest_pw = "destination-admin-secret-pw"
+    auth_store.create_user("admin@example.com", "admin", actor="cli")
+    dest_login = auth_store.set_password("admin@example.com", dest_pw)
+    dest_digest = auth_store.session_digest(dest_login.token)
+    assert dest_digest is not None
+
+    kept = bundle.restore_full_backup(archive, passphrase=PASSWORD)
+    assert kept.users_applied is False
+    assert any("Kept existing users.yaml" in warning for warning in kept.warnings)
+    assert auth_store.resolve_session(dest_digest) == dest_login.user
+    assert auth_store.login("admin@example.com", dest_pw).user.role == "admin"
+
+    # With overwrite_global=True on a fresh/skip-existing target, accounts replace
+    # destination users and all pre-existing destination sessions are logged out.
+    replaced = bundle.restore_full_backup(
+        archive, passphrase=PASSWORD, skip_existing=True, overwrite_global=True
+    )
+    assert replaced.users_applied is True
+    assert auth_store.resolve_session(dest_digest) is None
+    assert auth_store.resolve_session(source_digest) is None
+    assert auth_store.login("admin@example.com", admin_pw).user.role == "admin"
+    assert auth_store.login("editor@example.com", editor_pw).user.role == "editor"
+    assert auth_store.password_pending("pending@example.com") is True
+
+
+def test_users_backup_rejects_bad_archive_and_respects_skip_secrets(machine, tmp_path):
+    from openkb import auth_store
+
+    _make_kb(config.kb_root_dir() / "alpha")
+    auth_store.create_user("admin@example.com", "admin", actor="cli")
+    auth_store.set_password("admin@example.com", "backup-admin-secret-pw")
+
+    no_secrets = tmp_path / "no-secrets.okb.zip"
+    no_secret_manifest = bundle.create_full_backup(no_secrets, include_secrets=False)
+    assert no_secret_manifest["includes_secrets"] is False
+    assert {"path": "users.yaml", "reason": "secrets excluded"} in no_secret_manifest["global"][
+        "skipped"
+    ]
+
+    encrypted = tmp_path / "encrypted.okb.zip"
+    bundle.create_full_backup(encrypted, passphrase=PASSWORD)
+
+    machine("destination")
+    skipped = bundle.restore_full_backup(encrypted, skip_secrets=True)
+    assert skipped.users_applied is False
+    assert not (config.GLOBAL_CONFIG_DIR / "users.yaml").exists()
+    assert any("users.yaml" in warning for warning in skipped.warnings)
+
+    without = bundle.restore_full_backup(no_secrets, skip_existing=True)
+    assert not without.users_applied and not (config.GLOBAL_CONFIG_DIR / "users.yaml").exists()
+
+
+def test_env_admin_must_be_configured_before_restoring_accounts(machine, tmp_path, monkeypatch):
+    from openkb import auth_store
+
+    _make_kb(config.kb_root_dir() / "alpha")
+    monkeypatch.setenv("OPENKB_ADMIN_EMAILS", "admin@example.com")
+    auth_store.create_user("editor@example.com", "editor", actor="cli")
+    archive = tmp_path / "requires-env-admin.okb.zip"
+    bundle.create_full_backup(archive, passphrase=PASSWORD)
+
+    machine("destination")
+    with pytest.raises(BackupError, match="no enabled admin"):
+        bundle.restore_full_backup(archive, passphrase=PASSWORD)
+    assert not config.GLOBAL_CONFIG_DIR.exists()
+    monkeypatch.setenv("OPENKB_ADMIN_EMAILS", "admin@example.com")
+    assert bundle.restore_full_backup(archive, passphrase=PASSWORD).users_applied
+    assert auth_store.password_pending("admin@example.com")
+
+
+def test_restore_old_bundle_without_global_secret_file_list(machine, archive, tmp_path):
+    legacy = tmp_path / "legacy.okb.zip"
+    with ZipFile(archive) as source, ZipFile(legacy, "w") as target:
+        manifest = json.loads(source.read("bundle.json"))
+        del manifest["global"]["secret_files"]
+        data = json.dumps(manifest).encode("utf-8")
+        target.writestr("bundle.json", data)
+        target.comment = hashlib.sha256(data).hexdigest().encode("ascii")
+        for info in source.infolist():
+            if info.filename != "bundle.json":
+                target.writestr(info, source.read(info))
+    machine("destination")
+    result = bundle.restore_full_backup(legacy, passphrase=PASSWORD)
+    assert not result.users_applied
+    assert dotenv_values(config.GLOBAL_CONFIG_DIR / ".env")["LLM_API_KEY"] == GLOBAL_SECRET.decode()

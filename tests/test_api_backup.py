@@ -295,6 +295,7 @@ def test_bundle_inspection_and_restore(machine, tmp_path, overwrite):
         assert upload["global"] == {
             "settings_keys": ["language", "model"],
             "has_env": True,
+            "has_users": False,
             "skills": ["notes", "writer"],
         }
         assert [item["source_path"] for item in upload["kbs"]] == [str(alpha), str(beta)]
@@ -311,6 +312,7 @@ def test_bundle_inspection_and_restore(machine, tmp_path, overwrite):
         ]
         assert [item["name"] for item in result["skipped"]] == ["alpha"]
         assert result["global"] == {
+            "users_applied": False,
             "settings_applied": ["language", "model"] if overwrite else ["language"],
             "settings_kept": [] if overwrite else ["model"],
             "env_keys_applied": ["OPENAI_API_KEY"] if overwrite else [],

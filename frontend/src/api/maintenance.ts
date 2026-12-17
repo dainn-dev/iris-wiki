@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { ApiError, apiFetch, apiStream, getToken, getApiBase } from "./client"
+import { ApiError, apiFetch, apiStream, getToken, baseUrl, requestErrorScope, responseError } from "./client"
 import i18n from "@/lib/i18n"
 
 const outcome = z.enum(["added", "skipped", "failed"])
@@ -102,13 +102,15 @@ export async function streamUpload(
   form.append("stream", "true")
   files.forEach((f) => form.append("files", f))
   const token = getToken()
-  const res = await fetch(getApiBase().replace(/\/$/, "") + "/api/v1/add", {
+  const isCurrent = requestErrorScope(token)
+  const res = await fetch(baseUrl() + "/api/v1/add", {
     method: "POST",
     headers: token ? { Authorization: `Bearer ${token}` } : {},
     body: form,
     signal,
   })
   if (!res.ok || !res.body) {
+    if (res.status === 401 || res.status === 403) throw await responseError(res, { isCurrent })
     let detail = `${res.status} ${res.statusText}`
     let structured: { code: string; message: string } | undefined
     try {

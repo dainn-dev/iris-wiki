@@ -12,7 +12,8 @@ import { deleteKb, getKbConfig, patchKbConfig, type KbConfig, type ConfigSource 
 import {
   watchStart, watchStop, watchStatus, runRecompile, runLint, type WatchStatus,
 } from '@/api/maintenance'
-import type { SseEvent } from '@/api/client'
+import { ApiError, type SseEvent } from '@/api/client'
+import { useAuth } from '@/lib/auth-context'
 import { Switch } from '@/components/ui/switch'
 import { cn } from '@/lib/utils'
 import { UnLanguageDatalist, UN_LANG_LIST_ID } from '@/components/UnLanguageDatalist'
@@ -20,6 +21,7 @@ import { ModelListDatalist, MODEL_LIST_ID } from '@/components/ModelListDatalist
 import EntityTypesEditor from '@/components/EntityTypesEditor'
 import KbBackupSection from '@/components/KbBackupSection'
 
+const isForbidden = (e: unknown) => e instanceof ApiError && e.status === 403
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 /** Right-anchored settings sheet opened from KbDetail's header gear. Uses the
@@ -41,6 +43,7 @@ export default function KbSettingsSheet({
   onDeleted?: () => void
 }) {
   const { t } = useTranslation(['kbSettings', 'common'])
+  const { can } = useAuth()
   const reduce = useReducedMotion()
   // The control that opened the sheet (KbDetail's gear), captured just before
   // Radix moves focus inward, so we can hand focus back to it on close. We open
@@ -117,10 +120,12 @@ export default function KbSettingsSheet({
                 </div>
 
                 <div className="flex-1 min-h-0 overflow-y-auto scroll-edge-top px-4 py-4 space-y-6">
-                  <KbConfigSection kb={kb} />
-                  <KbMaintenanceSection kb={kb} open={open} docCount={docCount} onChanged={onChanged} />
-                  <KbBackupSection kb={kb} />
-                  <KbDangerSection kb={kb} onDeleted={onDeleted} />
+                  {can('kb.config') && <KbConfigSection kb={kb} />}
+                  {(can('watch') || can('doc.recompile_all') || can('lint')) && (
+                    <KbMaintenanceSection kb={kb} open={open} docCount={docCount} onChanged={onChanged} />
+                  )}
+                  {can('backup') && <KbBackupSection kb={kb} />}
+                  {can('kb.delete') && <KbDangerSection kb={kb} onDeleted={onDeleted} />}
                 </div>
               </motion.aside>
             </Dialog.Content>
@@ -165,7 +170,7 @@ function KbConfigSection({ kb }: { kb: string }) {
         const next = await patchKbConfig(kb, { config: { [field]: value } })
         apply(next)
       } catch (e) {
-        toast.error(t('common:saveError', { error: errMsg(e) }))
+        if (!isForbidden(e)) toast.error(t('common:saveError', { error: errMsg(e) }))
       } finally {
         setBusy(false)
       }
@@ -181,7 +186,7 @@ function KbConfigSection({ kb }: { kb: string }) {
       try {
         apply(await patchKbConfig(kb, { config: { entity_types: value } }))
       } catch (e) {
-        toast.error(t('common:saveError', { error: errMsg(e) }))
+        if (!isForbidden(e)) toast.error(t('common:saveError', { error: errMsg(e) }))
       } finally {
         setBusy(false)
       }
@@ -196,7 +201,7 @@ function KbConfigSection({ kb }: { kb: string }) {
       try {
         apply(await patchKbConfig(kb, { config: { images_enabled: value } }))
       } catch (e) {
-        toast.error(t('common:saveError', { error: errMsg(e) }))
+        if (!isForbidden(e)) toast.error(t('common:saveError', { error: errMsg(e) }))
       } finally {
         setBusy(false)
       }
@@ -220,7 +225,7 @@ function KbConfigSection({ kb }: { kb: string }) {
       apply(await patchKbConfig(kb, patch))
       toast.success(t('kbSettings:credSaved'))
     } catch (e) {
-      toast.error(t('common:saveError', { error: errMsg(e) }))
+      if (!isForbidden(e)) toast.error(t('common:saveError', { error: errMsg(e) }))
     } finally {
       setBusy(false)
     }
@@ -232,7 +237,7 @@ function KbConfigSection({ kb }: { kb: string }) {
       apply(await patchKbConfig(kb, { api_key: null }))
       toast.success(t('kbSettings:keyCleared'))
     } catch (e) {
-      toast.error(t('kbSettings:clearError', { error: errMsg(e) }))
+      if (!isForbidden(e)) toast.error(t('kbSettings:clearError', { error: errMsg(e) }))
     } finally {
       setBusy(false)
     }
@@ -638,6 +643,10 @@ function KbMaintenanceSection({
   onChanged?: () => void
 }) {
   const { t } = useTranslation(['kbSettings', 'common'])
+  const { can } = useAuth()
+  const canWatch = can('watch')
+  const canRecompile = can('doc.recompile_all')
+  const canLint = can('lint')
   const [watch, setWatch] = useState<WatchStatus | null>(null)
   const [watchError, setWatchError] = useState<string | null>(null)
   const [watchBusy, setWatchBusy] = useState(false)
@@ -652,12 +661,12 @@ function KbMaintenanceSection({
   const recompileAbortRef = useRef<AbortController | null>(null)
   useEffect(() => {
     return () => recompileAbortRef.current?.abort()
-  }, [])
+  }, [canRecompile])
 
   // Poll watcher status while the sheet is open so counters reflect reality
   // (added/skipped/failed tick up as the watcher ingests files).
   useEffect(() => {
-    if (!open) return
+    if (!open || !canWatch) return
     let cancelled = false
     const tick = () => {
       watchStatus(kb)
@@ -667,7 +676,10 @@ function KbMaintenanceSection({
           setWatchError(null)
         })
         .catch((e) => {
-          if (!cancelled) setWatchError(errMsg(e))
+          if (!cancelled) {
+            setWatchError(errMsg(e))
+            if (isForbidden(e)) clearInterval(iv)
+          }
         })
     }
     tick()
@@ -676,10 +688,10 @@ function KbMaintenanceSection({
       cancelled = true
       clearInterval(iv)
     }
-  }, [open, kb])
+  }, [open, kb, canWatch])
 
   const toggleWatch = useCallback(async () => {
-    if (watchBusy) return
+    if (!canWatch || watchBusy) return
     setWatchBusy(true)
     const wasActive = watch?.active === true
     try {
@@ -688,14 +700,14 @@ function KbMaintenanceSection({
       setWatchError(null)
       toast.success(wasActive ? t('kbSettings:watchStopped') : t('kbSettings:watchStarted'))
     } catch (e) {
-      toast.error(errMsg(e))
+      if (!isForbidden(e)) toast.error(errMsg(e))
     } finally {
       setWatchBusy(false)
     }
-  }, [kb, watch?.active, watchBusy, t])
+  }, [canWatch, kb, watch?.active, watchBusy, t])
 
   const startRecompile = useCallback(async () => {
-    if (recompileRunning) return
+    if (!canRecompile || recompileRunning) return
     setRecompileRunning(true)
     setRecompile({ status: 'running', docs: [], summary: null, error: null })
     // Fresh controller for this run — aborted on sheet close/unmount.
@@ -712,7 +724,7 @@ function KbMaintenanceSection({
       if (!aborted) {
         const message = errMsg(e)
         setRecompile((s) => ({ ...s, status: 'error', error: s.error ?? message }))
-        toast.error(t('kbSettings:recompileErrorToast', { error: message }))
+        if (!isForbidden(e)) toast.error(t('kbSettings:recompileErrorToast', { error: message }))
       }
     } finally {
       if (recompileAbortRef.current === controller) recompileAbortRef.current = null
@@ -722,21 +734,21 @@ function KbMaintenanceSection({
       // Recompiled pages change the wiki tree; keep the browse/来源 lists fresh.
       onChanged?.()
     }
-  }, [kb, recompileRunning, onChanged, t])
+  }, [canRecompile, kb, recompileRunning, onChanged, t])
 
   const runStructuralLint = useCallback(async () => {
-    if (lintBusy) return
+    if (!canLint || lintBusy) return
     setLintBusy(true)
     try {
       const res = (await runLint(kb, false)) as { message?: string; skipped?: boolean }
       setLintResult(res.message ?? (res.skipped ? t('kbSettings:lintSkipped') : t('kbSettings:lintDone')))
       toast.success(t('kbSettings:lintSuccessToast'))
     } catch (e) {
-      toast.error(t('kbSettings:lintErrorToast', { error: errMsg(e) }))
+      if (!isForbidden(e)) toast.error(t('kbSettings:lintErrorToast', { error: errMsg(e) }))
     } finally {
       setLintBusy(false)
     }
-  }, [kb, lintBusy, t])
+  }, [canLint, kb, lintBusy, t])
 
   const watchActive = watch?.active === true
 
@@ -745,7 +757,7 @@ function KbMaintenanceSection({
       <h3 className="text-[12px] font-semibold text-muted-foreground tracking-wide">{t('kbSettings:maintHeading')}</h3>
 
       {/* 文件监听（真实 /api/v1/watch/status） */}
-      <div className="rounded-2xl border border-[hsl(var(--glass-border))] glass-2 px-4 py-3.5">
+      {canWatch && <div className="rounded-2xl border border-[hsl(var(--glass-border))] glass-2 px-4 py-3.5">
         <div className="flex items-center gap-3">
           <span
             className={cn(
@@ -818,11 +830,11 @@ function KbMaintenanceSection({
             ))}
           </div>
         )}
-      </div>
+      </div>}
 
       {/* 维护动作 */}
       <div className="flex items-center gap-2">
-        <button
+        {canRecompile && <button
           onClick={startRecompile}
           disabled={recompileRunning || docCount === 0}
           title={docCount === 0 ? t('kbSettings:noCompiledDocs') : undefined}
@@ -830,25 +842,25 @@ function KbMaintenanceSection({
         >
           {recompileRunning ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
           {t('kbSettings:recompileAll')}
-        </button>
-        <button
+        </button>}
+        {canLint && <button
           onClick={runStructuralLint}
           disabled={lintBusy}
           className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-[hsl(var(--glass-border))] text-[12.5px] font-medium text-muted-foreground hover:bg-accent transition-colors disabled:opacity-60"
         >
           {lintBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5" />}
           {t('kbSettings:lint')}
-        </button>
+        </button>}
       </div>
 
-      {lintResult && (
+      {canLint && lintResult && (
         <div className="rounded-2xl border border-[hsl(var(--glass-border))] glass-2 px-4 py-3 text-[12.5px] text-muted-foreground whitespace-pre-wrap">
           {lintResult}
         </div>
       )}
 
       {/* 重新编译进度（真实 SSE） */}
-      {recompile.status !== 'idle' && (
+      {canRecompile && recompile.status !== 'idle' && (
         <div className="space-y-2.5">
           <div className="flex items-center gap-2 text-[13px] font-medium text-foreground">
             {recompile.status === 'running' && <Loader2 className="w-4 h-4 animate-spin text-accent-brand" />}
@@ -929,7 +941,7 @@ function KbDangerSection({ kb, onDeleted }: { kb: string; onDeleted?: () => void
       toast.success(t('kbSettings:dangerDeletedToast', { kb }))
       onDeleted?.()
     } catch (e) {
-      toast.error(t('kbSettings:dangerDeleteError', { error: errMsg(e) }))
+      if (!isForbidden(e)) toast.error(t('kbSettings:dangerDeleteError', { error: errMsg(e) }))
       setBusy(false)
     }
   }, [kb, matches, busy, onDeleted, t])

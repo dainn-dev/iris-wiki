@@ -50,6 +50,8 @@
   "docs": {
     "heading": "Tài liệu đã tải lên · {{count}}",
     "empty": "Chưa có tài liệu · chúng được biên dịch tự động vào KB sau khi tải lên",
+    "emptyReadOnly": "Chưa có tài liệu",
+    "uploadedBy": "Người tải lên: {{email}}",
     "pages_one": "{{count}} trang",
     "pages_other": "{{count}} trang",
     "reader": {
@@ -63,6 +65,7 @@
       "emptyDoc": "Tài liệu này không có văn bản được trích xuất."
     },
     "delete": {
+      "ownership": "Chỉ người tải lên hoặc quản trị viên mới có thể xóa tài liệu này.",
       "action": "Xóa tài liệu",
       "prompt": "Xóa?",
       "confirm": "Xóa",

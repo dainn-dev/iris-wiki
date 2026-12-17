@@ -1,4 +1,4 @@
-import { ApiError, apiFetch, baseUrl, getToken, parseApiError } from "./client"
+import { ApiError, apiFetch, baseUrl, getToken, parseApiError, requestErrorScope } from "./client"
 
 /** One KB entry in a backup plan (`GET /api/v1/backup/plan`). `issue` is set
  *  when the KB cannot be backed up at all (e.g. its directory is missing) —
@@ -85,6 +85,7 @@ export interface RestoreUploadKb {
 export interface RestoreUploadGlobal {
   settings_keys: string[]
   has_env: boolean
+  has_users: boolean
   skills: string[]
 }
 
@@ -135,13 +136,14 @@ export function uploadRestoreArchive(
     xhr.open("POST", baseUrl() + "/api/v1/restore/upload")
     xhr.responseType = "json"
     const token = getToken()
+    const isCurrent = requestErrorScope(token)
     if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`)
 
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300 && xhr.response?.upload_id) {
         resolve(xhr.response as RestoreUploadResponse)
       } else {
-        reject(parseApiError(xhr.status, xhr.statusText, xhr.response))
+        reject(parseApiError(xhr.status, xhr.statusText, xhr.response, { isCurrent }))
       }
     }
     xhr.onerror = () => reject(new ApiError(0, "Restore upload connection failed"))
@@ -184,6 +186,7 @@ export interface RestoreSkippedKb {
 }
 
 export interface RestoreGlobalResult {
+  users_applied: boolean
   settings_applied: string[]
   settings_kept: string[]
   env_keys_applied: string[]

@@ -4,6 +4,7 @@
     "general": "General",
     "conn": "Data sources",
     "backup": "Backup & restore",
+    "users": "Users",
     "about": "About"
   },
   "savedToast": "Global defaults saved",
@@ -29,6 +30,21 @@
     "desc": "Global default API credentials (written to ~/.config/openkb/.env; a KB's own .env and process env vars take precedence)",
     "clearPending": "Marked for removal; takes effect on save",
     "undoClear": "Undo"
+  },
+  "chatgpt": {
+    "title": "ChatGPT subscription",
+    "desc": "Sign in with your ChatGPT account via device code so chatgpt/* models work across this server without an API key. Leave LLM_BASE_URL empty when using chatgpt/* models.",
+    "connected": "Connected on this server",
+    "notConnected": "Not connected",
+    "connect": "Connect ChatGPT",
+    "reconnect": "Reconnect",
+    "busyHint": "Another administrator is connecting ChatGPT.",
+    "busyToast": "Another administrator is connecting ChatGPT. Try again in a moment.",
+    "promptIntro": "Open ChatGPT and enter this one-time code:",
+    "openVerify": "Open ChatGPT verification",
+    "waiting": "Waiting for ChatGPT confirmation…",
+    "connectedToast": "ChatGPT connected",
+    "pollError": "Could not check ChatGPT sign-in: {{error}}"
   },
   "general": {
     "langDesc": "The output language written into the compile prompt, e.g. en / 中文 / 日本語",

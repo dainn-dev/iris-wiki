@@ -68,14 +68,15 @@ async def test_accepted_upload_outlives_waiter(monkeypatch, kb_dir, upload_app, 
     release = asyncio.Event()
     calls = []
 
-    async def fake_add(kb, path, name, *, bundle, stop):
-        assert kb == kb_dir
+    async def fake_add(target_kb, path, name, *, upload_path, **kwargs):
+        assert target_kb == kb_dir
+        assert path.is_relative_to(kb_dir / ".openkb" / "staging")
         calls.append((path.name, path.read_bytes()))
         if len(calls) == 1:
             processing.set()
             await release.wait()
             return AddFileItem(
-                original_name=name, saved_path=str(path), status="added", message="ok"
+                original_name=name, saved_path=str(upload_path), status="added", message="ok"
             )
         return AddFileItem(original_name=name, status="failed", message="compile failed")
 
@@ -174,7 +175,9 @@ async def test_accepted_upload_outlives_waiter(monkeypatch, kb_dir, upload_app, 
                 headers=AUTH,
             )
             assert deletion.status_code == 409
-            assert sorted(p.name for p in (kb_dir / "raw").iterdir()) == ["same-1.md", "same.md"]
+            assert list((kb_dir / "raw").iterdir()) == []
+            staging = next((kb_dir / ".openkb" / "staging").glob("upload-*"))
+            assert (staging / "same.md").read_bytes() == b"one"
 
             # A second app must not see the running or retained job.
             async with httpx.AsyncClient(
@@ -211,7 +214,7 @@ async def test_terminal_error_and_retention(monkeypatch, kb_dir, upload_app):
     register_kb_alias("second", second_kb)
     monkeypatch.setattr(add_service, "_MAX_TERMINAL_SNAPSHOTS", 1)
 
-    def fake_add(path, kb, *, bundle, _batch_stop=None):
+    def fake_add(path, kb, *, bundle, _batch_stop=None, **kwargs):
         if path.name == "broken.md":
             raise RuntimeError(f"read failed: {path}")
         return AddFileResult(path.name, None, "skipped", "duplicate")
@@ -262,7 +265,7 @@ async def test_terminal_error_and_retention(monkeypatch, kb_dir, upload_app):
 async def test_delete_blocks_upload_and_forgets_snapshot(monkeypatch, kb_dir, upload_app):
     from openkb import api_kbs_router
 
-    def fake_add(path, kb, *, bundle, _batch_stop=None):
+    def fake_add(path, kb, *, bundle, _batch_stop=None, **kwargs):
         return AddFileResult(path.name, None, "skipped", "duplicate")
 
     monkeypatch.setattr(add_service, "_add_for_api", fake_add)

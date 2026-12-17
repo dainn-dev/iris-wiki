@@ -73,7 +73,9 @@ async def test_critique_invokes_html_critic_skill(tmp_path: Path, capsys):
     run_skill.assert_called_once()
     kwargs = run_skill.call_args.kwargs
     assert kwargs["skill_name"] == "openkb-html-critic"
-    assert "output/decks/real/index.html" in kwargs["intent"]
+    # The implementation passes the relative path via str(Path(...)),
+    # which uses native separators (backslashes on Windows).
+    assert str(Path("output/decks/real/index.html")) in kwargs["intent"]
     assert kwargs["kb_dir"] == kb_dir
     out = capsys.readouterr().out
     assert "Critique pass complete" in out
@@ -93,9 +95,8 @@ async def test_critique_accepts_absolute_path_inside_kb(tmp_path: Path):
 
     run_skill.assert_called_once()
     intent = run_skill.call_args.kwargs["intent"]
-    # Either the relative-to-kb form or the absolute path is in the
-    # intent — implementation may choose either, both reach the skill.
-    assert "abs/index.html" in intent or str(target) in intent
+    assert str(target.relative_to(kb_dir)) in intent
+    assert str(target) not in intent
 
 
 @pytest.mark.asyncio

@@ -11,9 +11,15 @@ import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, Di
 import { Input } from '@/components/ui/input'
 import { Progress } from '@/components/ui/progress'
 import { useRestoreFlow, type RestoreFlow } from '@/hooks/useRestoreFlow'
+import { useAuth } from '@/lib/auth-context'
 import { formatArchiveSize } from '@/lib/backup'
 
-export default function RestoreBackupDialog({ onRestored }: { onRestored?: (result: RestoreResponse) => void }) {
+export default function RestoreBackupDialog(props: { onRestored?: (result: RestoreResponse) => void }) {
+  const { can } = useAuth()
+  return can('backup') ? <AllowedRestoreBackupDialog {...props} /> : null
+}
+
+function AllowedRestoreBackupDialog({ onRestored }: { onRestored?: (result: RestoreResponse) => void }) {
   const { t } = useTranslation(['backup', 'common'])
   const [open, setOpen] = useState(false)
   const flow = useRestoreFlow((result) => {
@@ -123,6 +129,7 @@ function ReviewForm({ flow, upload }: { flow: RestoreFlow; upload: RestoreUpload
             <h3 className="font-semibold">{t('restore.global')}</h3>
             <p>{t('restore.settings')}: <Names items={upload.global.settings_keys} /></p>
             <p>{t(upload.global.has_env ? 'restore.globalCredentialsIncluded' : 'restore.globalCredentialsNotIncluded')}</p>
+            {upload.global.has_users && <p>{t('restore.accountsIncluded')}</p>}
             <p>{t('restore.skills')}: <Names items={upload.global.skills} /></p>
           </div>
         )}
@@ -153,6 +160,9 @@ function ReviewForm({ flow, upload }: { flow: RestoreFlow; upload: RestoreUpload
             <label htmlFor={`${id}-overwrite`}>{t('restore.overwriteGlobal')}</label>
           </div>
           <p id={`${id}-overwrite-note`} className="text-xs text-muted-foreground">{t('restore.keepExisting')}</p>
+          {upload.global?.has_users && flow.overwriteGlobal && !flow.skipSecrets && (
+            <p className="text-xs text-amber-700 dark:text-amber-400">{t('restore.overwriteAccountsNote')}</p>
+          )}
         </div>
       )}
 
@@ -239,6 +249,7 @@ function RestoreResult({ result }: { result: RestoreResponse }) {
           ))}
         </div>
       )}
+      {global?.users_applied && <p>{t('restore.accountsRestored')}</p>}
       <Warnings warnings={result.warnings} />
     </div>
   )

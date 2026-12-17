@@ -15,7 +15,8 @@ import {
 import { getGraph, getPage } from "@/api/wiki"
 import { listKbs, getKbConfig } from "@/api/kb"
 import { runDeckCommand, runSkillCommand } from "@/api/artifacts"
-import type { SseEvent } from "@/api/client"
+import { ApiError, type SseEvent } from "@/api/client"
+import { useAuth } from "@/lib/auth-context"
 import {
   foldSseEvent, initialTurnState, listSessions, loadSession, markToolStepsDone,
   deleteSession,
@@ -26,6 +27,7 @@ import {
 let seq = 100
 const nid = () => `m${seq++}`
 
+const isForbidden = (e: unknown) => e instanceof ApiError && e.status === 403
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 /**
@@ -270,6 +272,7 @@ export default function ChatSession() {
   const { id } = useParams()
   const location = useLocation() as { state?: NavState }
   const navigate = useNavigate()
+  const { can } = useAuth()
 
   const [kb, setKbState] = useState<string>(location.state?.kbId ?? "")
   const kbRef = useRef(kb)
@@ -345,9 +348,9 @@ export default function ChatSession() {
   // `model || defaultModel`.
   useEffect(() => {
     let cancelled = false
-    const pending = kb ? getKbConfig(kb) : Promise.resolve(null)
+    const pending = kb ? getKbConfig(kb, { silentForbidden: true }) : Promise.resolve(null)
     void pending.then((c) => { if (!cancelled) setDefaultModel(c?.model ?? "") })
-      .catch(() => {})
+      .catch(() => { if (!cancelled) setDefaultModel("") })
     return () => { cancelled = true }
   }, [kb])
 
@@ -410,7 +413,7 @@ export default function ChatSession() {
       if (!aborted) {
         const message = errMsg(e)
         patch((a) => ({ ...a, status: a.status === "done" ? a.status : "error", error: a.error ?? message }))
-        toast.error(t("chat:genErrorToast", { error: message }))
+        if (!isForbidden(e)) toast.error(t("chat:genErrorToast", { error: message }))
       }
     } finally {
       // A stream that ended without a terminal `final`/`error` (or was aborted)
@@ -425,6 +428,7 @@ export default function ChatSession() {
 
   /** Stream one assistant turn, folding each SSE event into its state live. */
   const runTurn = async (question: string, command: SlashCommand | null) => {
+    if (!can("chat") || (command && !can(command.permission))) return
     // Generator commands route to real deck/skill/graph endpoints, not chat.
     if (command?.id === "deck") return runArtifactTurn("deck", question)
     if (command?.id === "skill") return runArtifactTurn("skill", question)
@@ -481,7 +485,7 @@ export default function ChatSession() {
           done: true,
           steps: markToolStepsDone(prev.steps),
         }))
-        toast.error(t("chat:requestErrorToast", { error: message }))
+        if (!isForbidden(e)) toast.error(t("chat:requestErrorToast", { error: message }))
       }
     } finally {
       // Only relinquish the shared ref if this turn still owns it (a later turn
@@ -498,10 +502,11 @@ export default function ChatSession() {
     const st = location.state
     // Seed on any text OR a bare command (e.g. `/visualize` with no text).
     if (id !== "new" || startedRef.current || (!st?.text && !st?.commandId)) return
+    const command = st.commandId ? slashCommands.find((c) => c.id === st.commandId) ?? null : null
+    if (!can("chat") || (command && !can(command.permission))) return
     startedRef.current = true
     setKb(st.kbId ?? "")
     if (st.model) setModel(st.model)
-    const command = st.commandId ? slashCommands.find((c) => c.id === st.commandId) ?? null : null
     const text = st.text ?? ""
     setMsgs([{ id: nid(), role: "user", text, command: command?.cmd }])
     void runTurn(text, command)
@@ -600,7 +605,7 @@ export default function ChatSession() {
         // id (and runTurn) treat it as already-loaded and won't reload over it.
         msgsSessionIdRef.current = id
       } catch (e) {
-        if (!cancelled) toast.error(t("chat:errors.loadSession", { error: errMsg(e) }))
+        if (!cancelled && !isForbidden(e)) toast.error(t("chat:errors.loadSession", { error: errMsg(e) }))
       }
     }
     void restore()
@@ -650,13 +655,13 @@ export default function ChatSession() {
       // tool_result event to confirm it — so a click can 404. Fail gracefully.
       const message = errMsg(e)
       setPanel((p) => ({ ...p, loading: false, error: message }))
-      toast.error(t("chat:errors.openSource", { path: s.path, error: message }))
+      if (!isForbidden(e)) toast.error(t("chat:errors.openSource", { path: s.path, error: message }))
     }
   }
 
   const send = (text: string, command: SlashCommand | null) => {
     // A selected command may carry no text (e.g. `/visualize` takes no args).
-    if (running || !kbRef.current || (!text.trim() && !command)) return
+    if (running || !kbRef.current || (!text.trim() && !command) || (command && !can(command.permission))) return
     setMsgs((m) => [...m, { id: nid(), role: "user", text, command: command?.cmd }])
     void runTurn(text, command)
   }
@@ -676,7 +681,7 @@ export default function ChatSession() {
   const deleteCurrentSession = async () => {
     const sid = sessionIdRef.current
     const activeKb = kbRef.current
-    if (!sid || !activeKb || deleting) return
+    if (!can("chat") || !sid || !activeKb || deleting) return
     setDeleting(true)
     try {
       await deleteSession(activeKb, sid)
@@ -684,7 +689,7 @@ export default function ChatSession() {
       navigate("/")
     } catch (e) {
       setConfirmDelete(false)
-      toast.error(t("chat:errors.deleteSession", { error: errMsg(e) }))
+      if (!isForbidden(e)) toast.error(t("chat:errors.deleteSession", { error: errMsg(e) }))
     } finally {
       setDeleting(false)
     }

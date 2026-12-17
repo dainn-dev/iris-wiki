@@ -1,10 +1,12 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react'
 import katex from 'katex'
 import 'katex/dist/katex.min.css'
 import { Check, Code2, Copy, Maximize2, ZoomIn, ZoomOut } from 'lucide-react'
 import { toast } from 'sonner'
 import { useTheme } from '@/lib/theme'
-import { wikiImageUrl } from '@/api/wiki'
+import { useAuth } from '@/lib/auth-context'
+import { useTranslation } from 'react-i18next'
+import { fetchWikiImage, wikiImageUrl } from '@/api/wiki'
 
 /** Guard for [text](url) links: only render a real anchor for http(s) or
  *  scheme-less (relative) URLs. Anything with another scheme (javascript:,
@@ -160,30 +162,39 @@ function CodeBox({ code, lang }: { code: string; lang?: string }) {
   )
 }
 
-/** An extracted wiki image: `![alt](path)` where `path` is resolved against the
- *  wiki via `wikiImageUrl`. Falls back to a clickable link on load error so a
- *  broken/removed image never renders as a dead box. */
 function WikiImage({ alt, src, kb }: { alt: string; src: string; kb: string }) {
+  const { mode } = useAuth()
+  const { t } = useTranslation('auth')
+  const [media, setMedia] = useState<{ url: string } | null>(null)
   const [failed, setFailed] = useState(false)
-  const url = useMemo(() => wikiImageUrl(kb, src), [kb, src])
-  if (failed) {
-    return (
-      <div className="my-3">
+  useEffect(() => {
+    if (mode !== 'users') return
+    const controller = new AbortController()
+    let url: string | undefined
+    void fetchWikiImage(kb, src, controller.signal).then((blob) => {
+      if (controller.signal.aborted) return
+      url = URL.createObjectURL(blob)
+      setMedia({ url })
+    }).catch(() => {
+      if (!controller.signal.aborted) setFailed(true)
+    })
+    return () => {
+      controller.abort()
+      if (url) URL.revokeObjectURL(url)
+    }
+  }, [mode, src, kb])
+
+  const url = mode === 'users' ? media?.url : wikiImageUrl(kb, src, mode)
+  return (
+    <div className="my-3">
+      {failed ? (mode === 'users' ? <p className="text-sm text-muted-foreground">{t('imageUnavailable', { name: alt || src })}</p> : (
         <a href={url} target="_blank" rel="noopener noreferrer" className="text-accent-brand hover:underline text-[13px]">
           {alt ? `${alt} (${src})` : src}
         </a>
-      </div>
-    )
-  }
-  return (
-    <div className="my-3">
-      <img
-        src={url}
-        alt={alt}
-        loading="lazy"
-        onError={() => setFailed(true)}
-        className="max-w-full h-auto rounded-apple-md border border-[hsl(var(--glass-border))]"
-      />
+      )) : url ? (
+        <img src={url} alt={alt} loading="lazy" onError={() => setFailed(true)}
+          className="max-w-full h-auto rounded-apple-md border border-[hsl(var(--glass-border))]" />
+      ) : <p role="status" className="text-sm text-muted-foreground">{t('common:loading')}</p>}
     </div>
   )
 }
@@ -423,7 +434,7 @@ export default function MarkdownView({
       flushBlocks()
       const [, alt, src] = img
       if (kb) {
-        out.push(<WikiImage key={key++} alt={alt} src={src.trim()} kb={kb} />)
+        out.push(<WikiImage key={`${key++}:${kb}:${src}`} alt={alt} src={src.trim()} kb={kb} />)
       } else {
         // No KB context — render as a plain link (the src is not a real URL).
         out.push(

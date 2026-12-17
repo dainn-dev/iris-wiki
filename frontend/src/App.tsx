@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react"
-import { Routes, Route, useParams } from "react-router"
+import { Routes, Route, Navigate, useParams } from "react-router"
 import { MotionConfig } from "motion/react"
 import { KeyRound, Loader2 } from "lucide-react"
 import AppSidebar from "@/components/AppSidebar"
 import GdriveSyncProvider from "@/components/GdriveSyncProvider"
 import TitleBar from "@/components/TitleBar"
+import SignInScreen from "@/components/SignInScreen"
 import { ThemeToggle } from "@/lib/theme"
 import { LanguageToggle } from "@/lib/language"
 import { useTranslation } from "react-i18next"
@@ -19,7 +20,8 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
-import { getApiBase, getToken, onUnauthorized, setConnection } from "@/api/client"
+import { getApiBase, getSharedToken, setConnection } from "@/api/client"
+import { useAuth } from "@/lib/auth-context"
 import Home from "@/pages/Home"
 import ChatSession from "@/pages/ChatSession"
 import KbList from "@/pages/KbList"
@@ -57,7 +59,7 @@ function ConnectionDialog({
   useEffect(() => {
     if (open) {
       setBase(getApiBase())
-      setToken(getToken())
+      setToken(getSharedToken())
       setSubmitting(false)
     }
   }, [open])
@@ -126,16 +128,13 @@ function ConnectionDialog({
 }
 
 export default function App() {
-  const [authOpen, setAuthOpen] = useState(false)
+  const { phase, mode, user, can, tokenPrompt, setTokenPrompt } = useAuth()
 
   const isDesktopShell =
     typeof (window as { __OPENKB_DESKTOP__?: unknown }).__OPENKB_DESKTOP__ !== "undefined"
 
-  // Register the reactive 401 handler once. Any request that 401s opens the
-  // connection prompt (idempotent — repeated 401s just keep it open).
-  useEffect(() => {
-    onUnauthorized(() => setAuthOpen(true))
-  }, [])
+  if (phase !== "connected") return <><SignInScreen /><Toaster /></>
+  const fallback = can("kb.read") ? "/kb" : "/settings"
 
   return (
     <MotionConfig reducedMotion="user">
@@ -148,7 +147,7 @@ export default function App() {
         )}
         <div className="flex flex-1 min-h-0 w-full">
           <AppSidebar />
-          <main className="relative flex-1 min-w-0 overflow-hidden">
+          <main className={cn("relative flex-1 min-w-0 overflow-hidden", !isDesktopShell && user?.kind === "user" && "[&_.workbench-chrome-lane]:pr-36")}>
             {/* Global floating chrome cluster: overlays content on every route
                 (not the sidebar). It owns a reserved top-right "chrome lane"
                 (~112px from main's right edge) sized for the theme toggle NOW
@@ -164,9 +163,10 @@ export default function App() {
             >
               <ThemeToggle className="text-muted-foreground hover:text-foreground transition-colors" />
               <LanguageToggle className="text-muted-foreground hover:text-foreground transition-colors" />
+              {!isDesktopShell && <TitleBar />}
             </div>
             <Routes>
-              <Route path="/" element={<Home />} />
+              <Route path="/" element={can("chat") ? <Home /> : <Navigate replace to={fallback} />} />
               {/* No key={id}: ChatSession must NOT remount when runTurn adopts a
                   real session id mid-turn (the new→/chat/<sid> self-navigate) —
                   a remount there would abort the live stream and drop the
@@ -174,14 +174,14 @@ export default function App() {
                   re-runs on an `id` change and reloads only when navigating to a
                   DIFFERENT saved session, so switching /chat/A→/chat/B still
                   shows the right one. */}
-              <Route path="/chat/:id" element={<ChatSession />} />
-              <Route path="/kb" element={<KbList />} />
-              <Route path="/kb/:id" element={<KbDetailRoute />} />
+              <Route path="/chat/:id" element={can("chat") ? <ChatSession /> : <Navigate replace to={fallback} />} />
+              <Route path="/kb" element={can("kb.read") ? <KbList /> : <Navigate replace to="/settings" />} />
+              <Route path="/kb/:id" element={can("kb.read") ? <KbDetailRoute /> : <Navigate replace to="/settings" />} />
               <Route path="/settings" element={<Settings />} />
             </Routes>
           </main>
         </div>
-        <ConnectionDialog open={authOpen} onOpenChange={setAuthOpen} />
+        {mode !== "users" && <ConnectionDialog open={tokenPrompt} onOpenChange={setTokenPrompt} />}
         <Toaster />
       </div>
       </GdriveSyncProvider>

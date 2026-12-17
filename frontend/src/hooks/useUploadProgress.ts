@@ -63,7 +63,7 @@ function notifyCompletion(progress: UploadProgress) {
 
 /** Owns the upload for one mounted, KB-keyed detail page. SSE and polling
  * never write progress concurrently: polling takes over after the stream ends. */
-export function useUploadProgress(kb: string, refreshInventory: () => void) {
+export function useUploadProgress(kb: string, refreshInventory: () => void, enabled = true) {
   const [progress, setProgress] = useState<UploadProgress | null>(null)
   const [checking, setChecking] = useState(true)
   const [conflict, setConflict] = useState(false)
@@ -144,6 +144,7 @@ export function useUploadProgress(kb: string, refreshInventory: () => void) {
   }, [kb, refreshInventory])
 
   useEffect(() => {
+    if (!enabled) return
     const controller = new AbortController()
     request.current = controller
     const timer = setTimeout(() => {
@@ -154,10 +155,10 @@ export function useUploadProgress(kb: string, refreshInventory: () => void) {
       request.current?.abort()
       request.current = null
     }
-  }, [poll, release])
+  }, [enabled, poll, release])
 
   async function upload(files: File[]) {
-    if (!files.length || request.current || progress?.phase === 'running') return
+    if (!enabled || !files.length || request.current || progress?.phase === 'running') return
     const controller = new AbortController()
     request.current = controller
     setConflict(false)
@@ -223,7 +224,7 @@ export function useUploadProgress(kb: string, refreshInventory: () => void) {
         const outcome = finishWithError(local, message)
         setProgress(outcome)
         rememberFailures(files, outcome)
-        toast.error(message)
+        if (!(failure instanceof ApiError && failure.status === 403)) toast.error(message)
       }
     } finally {
       release(controller)

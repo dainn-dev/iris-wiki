@@ -34,9 +34,10 @@ from openkb._backup_archive import (
     valid_name,
     write_member,
 )
-from openkb._backup_global import ENV_FILE, GLOBAL_SECRETS, SETTINGS, SKILLS
+from openkb._backup_global import ENV_FILE, GLOBAL_SECRETS, SETTINGS, SKILLS, USERS_FILE
 from openkb._backup_pageindex import PLATFORM_FLAVORS, source_is_absolute
 from openkb._backup_secrets import MAX_SECRET_ENTRY_BYTES, SecretFile, decrypt_secrets
+from openkb.auth_store import AuthError
 from openkb.backup import (
     BACKUP_SUFFIX,
     RestoreResult,
@@ -58,7 +59,6 @@ _MAX_MANIFEST_BYTES = 32 * 1024 * 1024
 class FullRestoreResult(global_state.GlobalChanges):
     restored_kbs: list[RestoreResult] = field(default_factory=list)
     skipped_kbs: list[dict[str, str]] = field(default_factory=list)
-    warnings: list[str] = field(default_factory=list)
 
 
 def _kb_member(name: str) -> str:
@@ -160,7 +160,7 @@ def create_full_backup(
     """Snapshot the installation, verify the bundle, and publish it atomically."""
     try:
         dest = dest.absolute()
-        settings, secret, omitted = global_state.snapshot_config(include_secrets=include_secrets)
+        settings, secrets, omitted = global_state.snapshot_config(include_secrets=include_secrets)
         root = config.kb_root_dir()
         kbs, skipped = _sources(root, settings or {})
         if _expected_sources is not None and kbs != _expected_sources:
@@ -177,6 +177,7 @@ def create_full_backup(
             in {
                 config.GLOBAL_CONFIG_PATH.resolve(),
                 (config.GLOBAL_CONFIG_DIR / ENV_FILE).resolve(),
+                (config.GLOBAL_CONFIG_DIR / USERS_FILE).resolve(),
                 (config.GLOBAL_CONFIG_DIR / "global.lock").resolve(),
             }
         ):
@@ -201,7 +202,7 @@ def create_full_backup(
                     zf,
                     work,
                     settings,
-                    secret,
+                    secrets,
                     omitted,
                     passphrase=passphrase,
                     version=BUNDLE_FORMAT_VERSION,
@@ -231,7 +232,7 @@ def create_full_backup(
                             **record,
                         }
                     )
-                manifest["includes_secrets"] = secret is not None or any(
+                manifest["includes_secrets"] = bool(secrets) or any(
                     kb["includes_secrets"] for kb in manifest["kbs"]
                 )
                 data = json.dumps(manifest, indent=2).encode("utf-8")
@@ -244,7 +245,7 @@ def create_full_backup(
         return manifest
     except BackupError:
         raise
-    except (OSError, ValueError, RuntimeError, LockException, RecursionError) as exc:
+    except (OSError, ValueError, RuntimeError, LockException, RecursionError, AuthError) as exc:
         raise BackupError(f"Could not create installation backup: {exc}") from exc
 
 
@@ -360,6 +361,7 @@ def _bundle_records(manifest: object) -> tuple[dict, dict[str, int]]:
         if path.startswith(SKILLS) and path != SKILLS:
             if path.rstrip("/").rsplit("/", 1)[0] + "/" not in directories:
                 raise BackupError(f"Missing parent directory for bundle member {path!r}")
+    global_state.manifest_secret_files(section)
     secrets = GLOBAL_SECRETS in expected or any(kb["includes_secrets"] for kb in kbs)
     if manifest.get("includes_secrets") is not secrets:
         raise BackupError("Invalid bundle secrets metadata")
@@ -417,7 +419,7 @@ def read_backup_info(archive: Path) -> dict:
 class _Preflight:
     manifest: dict
     settings: dict | None = None
-    secret: SecretFile | None = None
+    secrets: dict[str, SecretFile] = field(default_factory=dict)
     skills: Path | None = None
 
 
@@ -448,13 +450,14 @@ def _read_global(
                     if result.settings.keys() & global_state.MACHINE_KEYS:
                         raise BackupError("Bundle settings contain machine-local registry keys")
                 elif passphrase:
-                    result.secret = decrypt_secrets(
+                    result.secrets = decrypt_secrets(
                         data.getvalue(),
                         passphrase,
                         global_state.GLOBAL_SECRET_SCOPE,
                         BUNDLE_FORMAT_VERSION,
-                        [ENV_FILE],
-                    )[ENV_FILE]
+                        global_state.manifest_secret_files(section),
+                    )
+                    global_state.validate_account_snapshot(result.secrets)
         elif extract:
             target = work / name
             with target.open("xb") as out:
@@ -563,7 +566,7 @@ def _apply(
         details = "; ".join(f"{name!r}: {reason}" for name, reason in conflicts.items())
         raise BackupConflict(f"Restore conflicts; use --skip-existing: {details}")
     global_state.preflight_global(
-        preflight.settings, preflight.secret, preflight.skills, overwrite=overwrite_global
+        preflight.settings, preflight.secrets, preflight.skills, overwrite=overwrite_global
     )
     result = FullRestoreResult(skipped_kbs=list(manifest["skipped"]))
     result.skipped_kbs.extend(
@@ -573,8 +576,8 @@ def _apply(
     )
     for item in manifest["global"]["skipped"]:
         result.warnings.append(f"Backup excluded global {item['path']!r}: {item['reason']}")
-    if skip_secrets and any(r["path"] == GLOBAL_SECRETS for r in manifest["global"]["files"]):
-        result.warnings.append("Global .env credentials were not restored (--skip-secrets).")
+    if skip_secrets and (names := global_state.manifest_secret_files(manifest["global"])):
+        result.warnings.append(f"Global secrets not restored (--skip-secrets): {', '.join(names)}.")
     pending = [kb["name"] for kb in manifest["kbs"] if kb["name"] not in conflicts]
     stage = "KB restore"
     try:
@@ -597,13 +600,13 @@ def _apply(
                     f"KB {name!r} moved from off-root path {kb['source_path']} "
                     f"to {restored.kb_dir}."
                 )
-        stage = "merging global settings and .env"
+        stage = "merging global settings and secrets"
         restored_default = next(
             (kb.kb_dir for kb in result.restored_kbs if kb.name == manifest["default_kb"]), None
         )
         global_state.apply_global_config(
             preflight.settings,
-            preflight.secret,
+            preflight.secrets,
             restored_default or _default_path(settings),
             update_default=bool(result.restored_kbs),
             overwrite=overwrite_global,
@@ -619,7 +622,7 @@ def _apply(
             f"skipped: {[kb['name'] for kb in result.skipped_kbs]}. "
             f"Global settings applied: {result.global_keys_applied}; "
             f".env keys applied: {result.env_keys_applied}; "
-            f"skills applied: {result.skills_applied}."
+            f"accounts restored: {result.users_applied}; skills applied: {result.skills_applied}."
         ) from exc
     result.warnings.extend(
         f"Kept existing global setting {key!r}." for key in result.global_keys_kept

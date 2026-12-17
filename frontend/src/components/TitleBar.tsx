@@ -2,6 +2,7 @@ import { useLocation } from "react-router"
 import { useTranslation } from "react-i18next"
 import { HardDrive, Cloud } from "lucide-react"
 import { getApiBase } from "@/api/client"
+import AccountMenu from "@/components/AccountMenu"
 
 /**
  * True only when a real desktop shell (Sub-project C: Tauri/Electron) has
@@ -78,12 +79,11 @@ export default function TitleBar() {
           {heading}
         </div>
         <ConnectionStatus />
+        <div className="ml-2" style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}><AccountMenu /></div>
       </div>
     )
   }
 
-  // Browser tab (today's only delivery): no title strip at all — the browser
-  // tab already shows the app title, so an in-page "IRIS WIKI — <route>"
-  // bar is dead chrome. The desktop-shell branch above is kept for Sub-project C.
-  return null
+  // On the web the account menu lives in App's compact chrome cluster.
+  return <AccountMenu />
 }

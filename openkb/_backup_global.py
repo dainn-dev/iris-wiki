@@ -29,12 +29,21 @@ from openkb._backup_archive import (
     write_member,
 )
 from openkb._backup_secrets import MAX_SECRET_ENTRY_BYTES, SecretFile, encrypt_secrets
+from openkb.auth_store import (
+    AuthError,
+    _auth_lock,
+    _save_sessions,
+    _write_private,
+    validate_users_backup,
+)
 from openkb.backup import _linked
 
 SETTINGS = "global/global.yaml"
 GLOBAL_SECRETS = "global/secrets.enc"
 SKILLS = "global/skills/"
 ENV_FILE = ".env"
+USERS_FILE = "users.yaml"
+SECRET_FILES = (ENV_FILE, USERS_FILE)
 # Outside the valid KB-name namespace (KB names never contain '/'), so the
 # derived AES-GCM key/AAD can never collide with a real per-KB secrets.enc.
 GLOBAL_SECRET_SCOPE = "openkb-installation/global"
@@ -85,27 +94,38 @@ def _read_bounded(path: Path, limit: int) -> bytes:
     return data
 
 
-def snapshot_config(*, include_secrets: bool) -> tuple[dict | None, SecretFile | None, list[dict]]:
-    """Read global.yaml + (optionally) the global .env under the config lock."""
-    with config._with_global_config_lock():
+def snapshot_config(
+    *, include_secrets: bool
+) -> tuple[dict | None, dict[str, SecretFile], list[dict]]:
+    """Read global.yaml + (optionally) .env and users.yaml under locks."""
+    with config._with_global_config_lock(), _auth_lock():
         settings = None
         if _check_type(config.GLOBAL_CONFIG_PATH, directory=False) is not None:
             settings = load_settings(_read_bounded(config.GLOBAL_CONFIG_PATH, MAX_SETTINGS_BYTES))
-        env_path = config.GLOBAL_CONFIG_DIR / ENV_FILE
-        if not include_secrets:
-            skipped = [{"path": ENV_FILE, "reason": "secrets excluded"}] if _lstat(env_path) else []
-            return settings, None, skipped
-        if (info := _check_type(env_path, directory=False)) is not None:
-            data = _read_bounded(env_path, MAX_SECRET_ENTRY_BYTES)
-            return settings, SecretFile(data, info.st_mtime_ns), []
-        return settings, None, []
+        secrets: dict[str, SecretFile] = {}
+        skipped: list[dict] = []
+        for filename in SECRET_FILES:
+            path = config.GLOBAL_CONFIG_DIR / filename
+            if not include_secrets:
+                if _lstat(path) is not None:
+                    skipped.append({"path": filename, "reason": "secrets excluded"})
+                continue
+            if (info := _check_type(path, directory=False)) is not None:
+                data = _read_bounded(path, MAX_SECRET_ENTRY_BYTES)
+                if filename == USERS_FILE:
+                    try:
+                        validate_users_backup(data)
+                    except ValueError as exc:
+                        raise BackupError(f"Cannot back up {USERS_FILE}: {exc}") from None
+                secrets[filename] = SecretFile(data, info.st_mtime_ns)
+        return settings, secrets, skipped
 
 
 def write_global(
     zf: ZipFile,
     work: Path,
     settings: dict | None,
-    secret: SecretFile | None,
+    secrets: dict[str, SecretFile],
     skipped: list[dict],
     *,
     passphrase: str | None,
@@ -124,12 +144,12 @@ def write_global(
     if settings is not None:
         portable = {key: value for key, value in settings.items() if key not in MACHINE_KEYS}
         write_bytes(SETTINGS, yaml.safe_dump(portable, allow_unicode=True).encode("utf-8"))
-    if secret is not None:
+    if secrets:
         if not passphrase:
             raise BackupPassphraseRequired("A passphrase is required to back up global credentials")
         write_bytes(
             GLOBAL_SECRETS,
-            encrypt_secrets({ENV_FILE: secret}, passphrase, GLOBAL_SECRET_SCOPE, version),
+            encrypt_secrets(secrets, passphrase, GLOBAL_SECRET_SCOPE, version),
         )
 
     def omit(name: str, exc: Exception) -> None:
@@ -180,11 +200,32 @@ def write_global(
     root = skills_root()
     if _lstat(root) is not None:
         visit(root, SKILLS)
-    return {"files": files, "directories": directories, "skipped": skipped}
+    return {
+        "files": files,
+        "directories": directories,
+        "skipped": skipped,
+        "secret_files": sorted(secrets),
+    }
+
+
+def manifest_secret_files(section: dict) -> list[str]:
+    """Old v1 bundles declared only the encrypted member, which held .env."""
+    encrypted = any(record["path"] == GLOBAL_SECRETS for record in section["files"])
+    names = section.get("secret_files", [ENV_FILE] if encrypted else [])
+    if (
+        not isinstance(names, list)
+        or any(name not in SECRET_FILES for name in names)
+        or len(set(names)) != len(names)
+        or bool(names) != encrypted
+    ):
+        raise BackupError("Invalid global secret file metadata")
+    return names
 
 
 @dataclass
 class GlobalChanges:
+    users_applied: bool = False
+    warnings: list[str] = field(default_factory=list)
     global_keys_applied: list[str] = field(default_factory=list)
     global_keys_kept: list[str] = field(default_factory=list)
     env_keys_applied: list[str] = field(default_factory=list)
@@ -220,16 +261,34 @@ def _env_plan(
     return values, applied, kept
 
 
+def validate_account_snapshot(
+    secrets: dict[str, SecretFile], *, require_admin: bool = False
+) -> None:
+    if USERS_FILE in secrets:
+        try:
+            validate_users_backup(secrets[USERS_FILE].data, require_admin=require_admin)
+        except ValueError as exc:
+            raise BackupError(f"Invalid users.yaml in backup: {exc}") from None
+
+
 def preflight_global(
-    settings: dict | None, secret: SecretFile | None, staged_skills: Path | None, *, overwrite: bool
+    settings: dict | None,
+    secrets: dict[str, SecretFile],
+    staged_skills: Path | None,
+    *,
+    overwrite: bool,
 ) -> None:
     """Validate shapes and permissions WITHOUT writing anything."""
     if settings is not None:
         path = config.GLOBAL_CONFIG_PATH
         if _check_type(path, directory=False) is not None:
             load_settings(_read_bounded(path, MAX_SETTINGS_BYTES))
-    if secret is not None:
-        _env_plan(config.GLOBAL_CONFIG_DIR / ENV_FILE, secret, overwrite)
+    if ENV_FILE in secrets:
+        _env_plan(config.GLOBAL_CONFIG_DIR / ENV_FILE, secrets[ENV_FILE], overwrite)
+    if USERS_FILE in secrets:
+        existing = _check_type(config.GLOBAL_CONFIG_DIR / USERS_FILE, directory=False)
+        if existing is None or overwrite:
+            validate_account_snapshot(secrets, require_admin=True)
     if staged_skills is not None:
         root = skills_root()
         _check_type(root.parent, directory=True)
@@ -254,9 +313,29 @@ def _apply_env(secret: SecretFile, overwrite: bool, changes: GlobalChanges) -> N
     changes.env_keys_kept.extend(kept)
 
 
+def _apply_users(secret: SecretFile, overwrite: bool, result: GlobalChanges) -> None:
+    path = config.GLOBAL_CONFIG_DIR / USERS_FILE
+    try:
+        with _auth_lock():
+            if _lstat(path) is not None and not overwrite:
+                result.warnings.append(
+                    "Kept existing users.yaml; pass --overwrite-global to replace user accounts."
+                )
+                return
+            _check_type(path, directory=False)
+            # Clear existing sessions first so a crash before writing users.yaml
+            # logs everyone out rather than letting pre-restore sessions hit new roles.
+            if _check_type(config.GLOBAL_CONFIG_DIR / "sessions.json", directory=False) is not None:
+                _save_sessions({})
+            _write_private(USERS_FILE, secret.data)
+    except AuthError as exc:
+        raise BackupError(str(exc)) from None
+    result.users_applied = True
+
+
 def apply_global_config(
     settings: dict | None,
-    secret: SecretFile | None,
+    secrets: dict[str, SecretFile],
     default: Path | None,
     *,
     update_default: bool,
@@ -264,7 +343,7 @@ def apply_global_config(
     changes: GlobalChanges,
 ) -> None:
     """Merge global settings while preserving the destination's registry."""
-    if not settings and secret is None and not update_default:
+    if not settings and not secrets and not update_default:
         return
     with config._with_global_config_lock():
         if settings or update_default:
@@ -285,8 +364,10 @@ def apply_global_config(
                 config._atomic_yaml_dump(config.GLOBAL_CONFIG_PATH, current)
             changes.global_keys_applied.extend(sorted(applied))
             changes.global_keys_kept.extend(kept)
-        if secret is not None:
-            _apply_env(secret, overwrite, changes)
+        if ENV_FILE in secrets:
+            _apply_env(secrets[ENV_FILE], overwrite, changes)
+        if USERS_FILE in secrets:
+            _apply_users(secrets[USERS_FILE], overwrite, changes)
 
 
 def apply_skills(staged: Path, *, overwrite: bool, changes: GlobalChanges) -> None:

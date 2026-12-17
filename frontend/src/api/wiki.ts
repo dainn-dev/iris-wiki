@@ -1,4 +1,6 @@
-import { apiFetch, getApiBase, getToken } from "./client"
+import { apiFetch, baseUrl, getSharedToken, responseError, requestErrorScope } from "./client"
+import type { AuthMode } from "./auth"
+import { mediaToken } from "@/lib/media-token"
 
 /** A concept-graph node. Shape mirrors `openkb.visualize.build_graph`. */
 export interface GraphData {
@@ -15,13 +17,19 @@ export interface GraphData {
   types: string[]
 }
 
-/** One ingested source document, as reported by `/api/v1/list`. */
+/** One ingested source document, as reported by `/api/v1/list`. `uploaded_by`/
+ *  `uploaded_at`/`can_remove` are additive (backend in progress): absent on
+ *  an older server, in which case the UI treats `can_remove` as true and
+ *  renders uploader/date as unknown — see `DocumentsPane` in KbDetail. */
 export interface WikiDocument {
   hash: string
   name: string
   type: string
   display_type: string
   pages: number | null
+  uploaded_by?: string | null
+  uploaded_at?: string | null
+  can_remove?: boolean
 }
 
 /**
@@ -49,19 +57,23 @@ export function getPage(kb: string, path: string): Promise<{ path: string; conte
   return apiFetch<{ path: string; content: string }>("/api/v1/page", { body: { kb, path } })
 }
 
-/**
- * Build the URL for one extracted wiki image (`GET /api/v1/wiki/image`).
- * `path` accepts both forms wiki markdown uses: note-relative
- * (`images/<doc>/<file>`) or wiki-root-relative (`sources/images/<doc>/<file>`).
- * The bearer token is appended as a query param so an `<img src>` can load it
- * without a custom header (browser `<img>` tags can't set Authorization).
- */
-export function wikiImageUrl(kb: string, path: string): string {
-  const base = getApiBase().replace(/\/$/, "")
+/** Only the legacy shared token or an explicitly supplied media token may be used in an image URL. */
+export function wikiImageUrl(kb: string, path: string, mode: AuthMode | null, media?: string): string {
   const qs = new URLSearchParams({ kb, path })
-  const token = getToken()
+  const token = mode === "users" ? media : mode === "token" ? getSharedToken() : undefined
   if (token) qs.set("token", token)
-  return `${base}/api/v1/wiki/image?${qs.toString()}`
+  return `${baseUrl()}/api/v1/wiki/image?${qs.toString()}`
+}
+
+/** Fetch rather than rely on img.onerror, which cannot distinguish 401 from a missing image. */
+export async function fetchWikiImage(kb: string, path: string, signal: AbortSignal): Promise<Blob> {
+  const isCurrent = requestErrorScope()
+  const load = (token: string) => fetch(wikiImageUrl(kb, path, "users", token), { signal, referrerPolicy: "no-referrer" })
+  const token = await mediaToken()
+  let response = await load(token)
+  if (response.status === 401) response = await load(await mediaToken(token))
+  if (!response.ok) throw await responseError(response, { isCurrent, silentUnauthorized: true })
+  return response.blob()
 }
 
 export function getKbInventory(kb: string): Promise<KbInventory> {

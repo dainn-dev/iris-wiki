@@ -68,6 +68,10 @@ def _print_bundle_restore(result: FullRestoreResult) -> None:
     ):
         if applied:
             click.echo(f"{label} restored: {', '.join(applied)}.")
+    if result.users_applied:
+        click.echo(
+            "Workbench accounts restored. Sign in again with the restored account credentials."
+        )
     for warning in result.warnings:
         _warning(warning)
     click.echo(

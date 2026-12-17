@@ -166,6 +166,11 @@ class DocumentItem(BaseModel):
     type: str
     display_type: str
     pages: int | None = None
+    uploaded_by: str | None = None
+    uploaded_at: str | None = None
+    # Populated by the route layer (depends on the caller's principal), never
+    # by get_kb_list itself — see openkb.permissions.can_remove_document.
+    can_remove: bool = True
 
 
 class ListResponse(BaseModel):

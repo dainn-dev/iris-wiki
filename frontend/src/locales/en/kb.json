@@ -50,6 +50,8 @@
   "docs": {
     "heading": "Uploaded documents · {{count}}",
     "empty": "No documents yet · they compile into the KB automatically after upload",
+    "emptyReadOnly": "No documents yet",
+    "uploadedBy": "Uploaded by: {{email}}",
     "pages_one": "{{count}} page",
     "pages_other": "{{count}} pages",
     "reader": {
@@ -64,6 +66,7 @@
     },
     "delete": {
       "action": "Delete document",
+      "ownership": "Only the uploader or an administrator can remove this document.",
       "prompt": "Delete?",
       "confirm": "Delete",
       "cancel": "Cancel",

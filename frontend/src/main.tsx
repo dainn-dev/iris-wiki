@@ -4,6 +4,7 @@ import { HashRouter } from "react-router"
 import App from "./App"
 import { ThemeProvider } from "@/lib/theme"
 import { LanguageProvider } from "@/lib/language"
+import { AuthProvider } from "@/lib/auth-provider"
 import "./lib/i18n"
 import "./index.css"
 
@@ -12,7 +13,9 @@ createRoot(document.getElementById("root")!).render(
     <LanguageProvider>
       <ThemeProvider>
         <HashRouter>
-          <App />
+          <AuthProvider>
+            <App />
+          </AuthProvider>
         </HashRouter>
       </ThemeProvider>
     </LanguageProvider>

@@ -16,7 +16,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.types import Receive, Scope, Send
 
-from openkb import config
+from openkb import audit, config
 from openkb._backup_archive import (
     BackupConflict,
     BackupError,
@@ -38,7 +38,8 @@ from openkb.api_backup_models import (
     RestoreUploadResponse,
 )
 from openkb.api_backup_upload import receive_archive
-from openkb.api_helpers import require_bearer_token
+from openkb.auth import Principal
+from openkb.auth_store import AuthError
 from openkb.backup import BACKUP_SUFFIX, RestoreResult, create_backup, restore_backup
 from openkb.backup_bundle import (
     _sources,
@@ -63,6 +64,7 @@ from openkb.backup_service import (
     paused_kbs,
 )
 from openkb.connectors.sync_service import GDriveSyncRegistry
+from openkb.permissions import require_permission
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +81,8 @@ class _TransferRoute(APIRoute):
             try:
                 await run_in_threadpool(_registry(request).sweep)
                 return await handle(request)
+            except AuthError as exc:
+                error = TransferError(exc.code, str(exc), exc.status)
             except TransferError as exc:
                 error = exc
             except BackupPassphraseRequired:
@@ -107,7 +111,13 @@ class _TransferRoute(APIRoute):
                 error = TransferError("error", "Invalid backup or restore request.")
             except HTTPException as exc:
                 detail = "Bearer token required." if exc.status_code == 401 else "Invalid request."
-                error = TransferError("error", detail, exc.status_code)
+                code = (
+                    "unauthenticated"
+                    if exc.status_code == 401
+                    and getattr(request.state, "auth_mode", None) == "users"
+                    else "error"
+                )
+                error = TransferError(code, detail, exc.status_code)
             except Exception as exc:
                 # The client gets a fixed message; keep the cause diagnosable here.
                 # Only our own BackupError text is logged (it names paths, never
@@ -133,9 +143,11 @@ class _TransferRoute(APIRoute):
 backup_router = APIRouter(
     prefix="/api/v1",
     route_class=_TransferRoute,
-    responses={status: {"model": BackupErrorResponse} for status in (400, 401, 404, 409, 413, 500)},
+    responses={
+        status: {"model": BackupErrorResponse} for status in (400, 401, 403, 404, 409, 413, 500)
+    },
 )
-_AUTH = [Depends(require_bearer_token)]
+_AUTH = [Depends(require_permission("backup"))]
 
 
 def _space_error() -> TransferError:
@@ -231,9 +243,12 @@ async def plan_backup(
     return await run_in_threadpool(_plan, kb)
 
 
-@backup_router.post("/backup", dependencies=_AUTH)
+@backup_router.post("/backup")
 async def backup_endpoint(
-    body: BackupCreateRequest, request: Request, response: Response
+    body: BackupCreateRequest,
+    request: Request,
+    response: Response,
+    principal: Principal = Depends(require_permission("backup")),
 ) -> BackupCreateResponse:
     response.headers["Cache-Control"] = "no-store"
     registry = _registry(request)
@@ -259,7 +274,17 @@ async def backup_endpoint(
         ):
             # Keep the guard and quiescence until the worker either publishes a ticket or cleans up.
             with CancelScope(shield=True):
-                return await run_in_threadpool(_build, registry, kind, label, sources, args)
+                result = await run_in_threadpool(_build, registry, kind, label, sources, args)
+                ip = request.client.host if request.client else None
+                await run_in_threadpool(
+                    audit.record,
+                    "backup.create",
+                    actor=principal.id,
+                    target=kind,
+                    kb=body.kb,
+                    ip=ip,
+                )
+                return result
 
 
 def _build(
@@ -465,6 +490,7 @@ def _apply_restore(
                 for item in full.skipped_kbs
             ],
             "global": {
+                "users_applied": full.users_applied,
                 "settings_applied": full.global_keys_applied,
                 "settings_kept": full.global_keys_kept,
                 "env_keys_applied": full.env_keys_applied,
@@ -494,14 +520,24 @@ def _restore(
             ) from None
 
 
-@backup_router.post("/restore", dependencies=_AUTH)
+@backup_router.post("/restore")
 async def restore_endpoint(
-    body: RestoreApplyRequest, request: Request, response: Response
+    body: RestoreApplyRequest,
+    request: Request,
+    response: Response,
+    principal: Principal = Depends(require_permission("backup")),
 ) -> RestoreApplyResponse:
     response.headers["Cache-Control"] = "no-store"
     registry = _registry(request)
     with registry.operation(), CancelScope(shield=True):
-        return await run_in_threadpool(_restore, registry, body, request.app.state.gdrive_registry)
+        result = await run_in_threadpool(
+            _restore, registry, body, request.app.state.gdrive_registry
+        )
+    ip = request.client.host if request.client else None
+    await run_in_threadpool(
+        audit.record, "backup.restore", actor=principal.id, target=result.kind, kb=body.name, ip=ip
+    )
+    return result
 
 
 @backup_router.delete("/restore/upload/{upload_id}", dependencies=_AUTH)

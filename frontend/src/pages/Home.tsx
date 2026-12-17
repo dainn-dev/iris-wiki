@@ -71,7 +71,7 @@ export default function Home() {
   useEffect(() => {
     if (!kbId) return
     let cancelled = false
-    void getKbConfig(kbId)
+    void getKbConfig(kbId, { silentForbidden: true })
       .then((config) => {
         if (!cancelled) setDefaultModel({ kb: kbId, model: config.model })
       })

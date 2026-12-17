@@ -3,19 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import json
 import os
 import time
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.concurrency import run_in_threadpool
 from starlette.staticfiles import StaticFiles
 
+from openkb import audit
 from openkb.agent.chat import build_chat_session_agent, iter_chat_turn_events
 from openkb.agent.chat_session import ChatSession, load_session
 from openkb.agent.query import (
@@ -31,6 +30,8 @@ from openkb.api_models import (
     RemoveRequest,
     SkillRequest,
 )
+from openkb.auth import Principal
+from openkb.auth import require_bearer_token as require_bearer_token
 from openkb.cli import (
     initialize_kb,
     iter_recompile,
@@ -44,9 +45,8 @@ from openkb.config import (
     resolve_kb_alias,
 )
 from openkb.log import append_log
+from openkb.permissions import can_remove_document
 from openkb.watch_service import WatchRegistry
-
-security = HTTPBearer(auto_error=False)
 
 
 def _configure_cors(app: FastAPI) -> None:
@@ -88,33 +88,6 @@ def _mount_web_ui(app: FastAPI) -> None:
     web_dir = Path(__file__).resolve().parent / "web"
     if web_dir.is_dir():
         app.mount("/", StaticFiles(directory=str(web_dir), html=True), name="web-ui")
-
-
-def require_bearer_token(
-    credentials: HTTPAuthorizationCredentials | None = Depends(security),
-    token: str | None = Query(default=None),
-) -> None:
-    expected = os.environ.get("OPENKB_API_TOKEN")
-    if not expected:
-        # Auth is opt-in. With no OPENKB_API_TOKEN configured the API is open —
-        # the local-first default so `openkb-api` + open the browser just works
-        # with no config. A deployer who exposes the server sets
-        # OPENKB_API_TOKEN to require a bearer token (main() warns when bound to
-        # a non-loopback host without one).
-        return
-    if credentials is not None and credentials.scheme.lower() == "bearer":
-        if hmac.compare_digest(credentials.credentials, expected):
-            return
-    # Fall back to a `?token=` query param: browser `<img>`/`<link>`/media tags
-    # cannot set an Authorization header, so the wiki-image endpoint passes the
-    # token in the URL instead. Accepting it here keeps image loading working
-    # on a token-protected server without weakening header auth.
-    if token is not None and hmac.compare_digest(token, expected):
-        return
-    raise HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Bearer token required.",
-    )
 
 
 def _resolve_kb(value: str) -> Path:
@@ -167,10 +140,14 @@ def _save_query_answer(kb_dir: Path, question: str, answer: str) -> Path | None:
     return save_exploration(kb_dir, question, answer)
 
 
-def _load_or_create_session(kb_dir: Path, session_id: str | None) -> ChatSession:
+def _load_or_create_session(
+    kb_dir: Path, session_id: str | None, *, owner: str | None = None
+) -> ChatSession:
     if session_id:
         try:
             return load_session(kb_dir, session_id)
+        except ValueError as exc:
+            raise HTTPException(400, "Invalid chat session ID.") from exc
         except FileNotFoundError as exc:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -180,7 +157,7 @@ def _load_or_create_session(kb_dir: Path, session_id: str | None) -> ChatSession
     config = resolve_effective_config(kb_dir)[0]
     model = config.get("model", DEFAULT_CONFIG["model"])
     language = config.get("language", "en")
-    return ChatSession.new(kb_dir, model, language)
+    return ChatSession.new(kb_dir, model, language, owner=owner)
 
 
 def _sse(event: str, data: dict[str, Any]) -> str:
@@ -203,7 +180,11 @@ async def _stream_query(
         language = config.get("language", "en")
         images_enabled = bool(config.get("images_enabled", True))
         agent = build_query_agent(
-            str(kb_dir / "wiki"), model, language=language, bundle=bundle, images_enabled=images_enabled
+            str(kb_dir / "wiki"),
+            model,
+            language=language,
+            bundle=bundle,
+            images_enabled=images_enabled,
         )
         final_answer = ""
         async for event in iter_agent_response_events(
@@ -247,12 +228,13 @@ async def _stream_chat(
     fastapi_request: Request,
     *,
     bundle=None,
+    read_only: bool = False,
 ) -> AsyncIterator[str]:
     yield _sse("start", {"endpoint": "chat", "session_id": session.id})
     run_config = build_run_config_from_bundle(session.model, bundle)
     try:
         append_log(kb_dir / "wiki", "query", request.message)
-        agent = build_chat_session_agent(kb_dir, session, bundle=bundle)
+        agent = build_chat_session_agent(kb_dir, session, bundle=bundle, read_only=read_only)
         async for event in iter_chat_turn_events(
             agent, session, request.message, run_config=run_config
         ):
@@ -264,9 +246,47 @@ async def _stream_chat(
     yield _sse("done", {})
 
 
+def document_owner_check(principal: Principal) -> Callable[[dict], bool]:
+    return lambda metadata: can_remove_document(principal, metadata.get("uploaded_by"))
+
+
+def audit_remove(
+    request: RemoveRequest, principal: Principal, ip: str | None, result: dict
+) -> str | None:
+    result_status: str | None = result.get("status")
+    if result_status in {"forbidden", "removed", "partial"}:
+        audit.record(
+            "doc.remove",
+            actor=principal.id,
+            kb=request.kb,
+            ip=ip,
+            target=result.get("doc_name"),
+            outcome={"forbidden": "denied", "removed": "ok", "partial": "partial"}[result_status],
+        )
+    return result_status
+
+
+async def audit_recompile(
+    request: RecompileRequest, raw_request: Request, principal: Principal, error_code: int | None
+) -> None:
+    if request.dry_run and error_code != 403:
+        return
+    await run_in_threadpool(
+        audit.record,
+        "doc.recompile_all" if request.all_docs else "doc.recompile",
+        actor=principal.id,
+        kb=request.kb,
+        ip=raw_request.client.host if raw_request.client else None,
+        outcome="denied" if error_code == 403 else "failed" if error_code else "ok",
+    )
+
+
 async def _stream_remove(
     request: RemoveRequest,
     kb_dir: Path,
+    *,
+    principal: Principal,
+    ip: str | None,
 ) -> AsyncIterator[str]:
     """SSE view of remove: start, plan, per-stage progress, final, done.
 
@@ -283,9 +303,12 @@ async def _stream_remove(
             keep_raw=request.keep_raw,
             keep_empty=request.keep_empty,
             dry_run=request.dry_run,
+            can_remove=document_owner_check(principal),
         )
-        status_value = result.get("status")
-        if status_value == "not_found":
+        status_value = await run_in_threadpool(audit_remove, request, principal, ip, result)
+        if status_value == "forbidden":
+            yield _sse("error", {"code": 403, "message": result["message"]})
+        elif status_value == "not_found":
             yield _sse("error", {"code": 404, "message": "Document not found."})
         elif status_value == "multiple":
             yield _sse(
@@ -322,6 +345,7 @@ async def _stream_recompile(
     fastapi_request: Request,
     *,
     bundle=None,
+    principal: Principal,
 ) -> AsyncIterator[str]:
     """SSE view of recompile: start, per-doc progress, final, done.
 
@@ -342,6 +366,7 @@ async def _stream_recompile(
                 dry_run=request.dry_run,
                 refresh_schema=request.refresh_schema,
                 bundle=bundle,
+                can_recompile=document_owner_check(principal),
             ):
                 # Cooperative stop: an aborting client (Stop / navigate-away)
                 # must let the generator exit so ``async with mutation_lock``
@@ -351,6 +376,9 @@ async def _stream_recompile(
                     break
                 name = event.get("event")
                 if name == "error":
+                    await audit_recompile(
+                        request, fastapi_request, principal, event.get("code", 500)
+                    )
                     yield _sse(
                         "error",
                         {
@@ -366,6 +394,7 @@ async def _stream_recompile(
                 elif name == "doc":
                     yield _sse("doc", {k: v for k, v in event.items() if k != "event"})
                 elif name == "final":
+                    await audit_recompile(request, fastapi_request, principal, None)
                     yield _sse("final", {k: v for k, v in event.items() if k != "event"})
         except Exception as exc:
             yield _sse("error", {"message": f"Recompile failed: {exc}"})

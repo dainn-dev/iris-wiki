@@ -390,7 +390,7 @@ class TestUpdateIndex:
             doc_brief="Introduces transformers",
             concept_briefs={"attention": "Focus mechanism", "transformer": "NN architecture"},
         )
-        text = (wiki / "index.md").read_text()
+        text = (wiki / "index.md").read_text(encoding="utf-8")
         assert "[[summaries/my-doc]] (short) — Introduces transformers" in text
         assert "[[concepts/attention]] — Focus mechanism" in text
         assert "[[concepts/transformer]] — NN architecture" in text
@@ -410,7 +410,7 @@ class TestUpdateIndex:
             ["attention"],
             concept_briefs={"attention": "New brief"},
         )
-        text = (wiki / "index.md").read_text()
+        text = (wiki / "index.md").read_text(encoding="utf-8")
         assert "- [[concepts/transformer]] — Uses [[concepts/attention]] internally" in text
         assert "- [[concepts/attention]] — New brief" in text
         assert text.count("[[concepts/attention]] — New brief") == 1
@@ -423,7 +423,7 @@ class TestUpdateIndex:
             encoding="utf-8",
         )
         _update_index(wiki, "my-doc", [], doc_brief="New brief")
-        text = (wiki / "index.md").read_text()
+        text = (wiki / "index.md").read_text(encoding="utf-8")
         assert text.count("[[summaries/my-doc]]") == 1
 
     def test_backwards_compat_no_briefs(self, tmp_path):
@@ -434,7 +434,7 @@ class TestUpdateIndex:
             encoding="utf-8",
         )
         _update_index(wiki, "my-doc", ["attention"])
-        text = (wiki / "index.md").read_text()
+        text = (wiki / "index.md").read_text(encoding="utf-8")
         assert "[[summaries/my-doc]]" in text
         assert "[[concepts/attention]]" in text
 
@@ -458,7 +458,7 @@ class TestUpdateIndex:
             concept_briefs={"attention": "New brief"},
         )
 
-        text = (wiki / "index.md").read_text()
+        text = (wiki / "index.md").read_text(encoding="utf-8")
         assert "- [[summaries/my-doc]] (short) — Mentions [[concepts/attention]] here" in text
         assert "- [[concepts/attention]] — New brief" in text
         assert "- [[concepts/attention]] — Old brief" not in text
@@ -482,7 +482,7 @@ class TestUpdateIndex:
             concept_briefs={"attention": "New brief"},
         )
 
-        text = (wiki / "index.md").read_text()
+        text = (wiki / "index.md").read_text(encoding="utf-8")
         assert "- [[summaries/my-doc]] (short) — Mentions [[concepts/attention]] here" in text
         assert "- [[concepts/attention]] — New brief" in text
 
@@ -494,7 +494,7 @@ class TestUpdateIndex:
             encoding="utf-8",
         )
         _update_index(wiki, "my-doc", [], doc_brief="Brief")
-        text = (wiki / "index.md").read_text()
+        text = (wiki / "index.md").read_text(encoding="utf-8")
         assert "## Documents" in text
         assert "[[summaries/my-doc]] (short) — Brief" in text
 
@@ -506,7 +506,7 @@ class TestUpdateIndex:
             encoding="utf-8",
         )
         _update_index(wiki, "my-doc", ["attention"], concept_briefs={"attention": "Focus"})
-        text = (wiki / "index.md").read_text()
+        text = (wiki / "index.md").read_text(encoding="utf-8")
         assert "## Concepts" in text
         assert "[[concepts/attention]] — Focus" in text
         assert "[[summaries/my-doc]]" in text
@@ -528,7 +528,7 @@ class TestUpdateIndex:
             entity_names=["anthropic"],
             entity_meta={"anthropic": ("organization", "AI lab.")},
         )
-        text = (wiki / "index.md").read_text()
+        text = (wiki / "index.md").read_text(encoding="utf-8")
         assert "## Entities" in text
         # Canonical order: Entities before Explorations.
         assert text.index("## Entities") < text.index("## Explorations")
@@ -1216,7 +1216,7 @@ class TestCompileShortDoc:
         assert 'sources: ["summaries/test-doc.md"]' in concept_path.read_text()
 
         # Verify index updated
-        index_text = (wiki / "index.md").read_text()
+        index_text = (wiki / "index.md").read_text(encoding="utf-8")
         assert "[[summaries/test-doc]]" in index_text
         assert "[[concepts/transformer]]" in index_text
 
@@ -1448,7 +1448,7 @@ class TestCompileShortDocFallbacks:
 
         # Summary still written, index updated with the document.
         assert (wiki / "summaries" / "doc.md").exists()
-        index_text = (wiki / "index.md").read_text()
+        index_text = (wiki / "index.md").read_text(encoding="utf-8")
         assert "[[summaries/doc]]" in index_text
         # No concept pages produced from the unusable plan.
         assert not list((wiki / "concepts").glob("*.md"))
@@ -1658,7 +1658,7 @@ class TestCompileLongDoc:
         assert concept_path.exists()
         assert "Deep Learning" in concept_path.read_text()
 
-        index_text = (wiki / "index.md").read_text()
+        index_text = (wiki / "index.md").read_text(encoding="utf-8")
         assert "[[summaries/big-doc]]" in index_text
         assert "[[concepts/deep-learning]]" in index_text
 
@@ -1766,7 +1766,7 @@ class TestCompileConceptsPlan:
         assert "old-paper.pdf" in att_text
 
         # Verify index updated
-        index_text = (wiki / "index.md").read_text()
+        index_text = (wiki / "index.md").read_text(encoding="utf-8")
         assert "[[concepts/flash-attention]]" in index_text
         assert "[[concepts/attention]]" in index_text
 
@@ -1992,7 +1992,7 @@ class TestCompileConceptsPlan:
         page = wiki / "concepts" / "ghost-concept.md"
         assert not page.exists()
         # And no concept index entry either.
-        index_text = (wiki / "index.md").read_text()
+        index_text = (wiki / "index.md").read_text(encoding="utf-8")
         assert "[[concepts/ghost-concept]]" not in index_text
         # Definitely no raw JSON written anywhere as a body.
         assert not any('"content":' in p.read_text() for p in (wiki / "concepts").glob("*.md"))
@@ -2139,7 +2139,7 @@ class TestBriefIntegration:
         assert 'description: "NN architecture using self-attention"' in concept_text
 
         # Index has briefs
-        index_text = (wiki / "index.md").read_text()
+        index_text = (wiki / "index.md").read_text(encoding="utf-8")
         assert "— A paper about transformers" in index_text
         assert "— NN architecture using self-attention" in index_text
 

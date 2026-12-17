@@ -20,6 +20,8 @@ import { useUploadProgress } from '@/hooks/useUploadProgress'
 import { useGdriveSync } from '@/lib/gdrive-sync-context'
 import { completedFileCount } from '@/lib/gdrive-sync-state'
 import { cn } from '@/lib/utils'
+import { useAuth } from '@/lib/auth-context'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 
 /** True when `line` looks like a line of a YAML frontmatter block: a blank line,
  *  a `#` comment, a `- ` list item, an indented continuation, or a `key: value`
@@ -97,6 +99,9 @@ export default function KbDetail() {
   const { id = '' } = useParams()
   const navigate = useNavigate()
   const { t } = useTranslation(['kb', 'common'])
+  const { can } = useAuth()
+  const showSettings = can('kb.config') || can('watch') || can('doc.recompile_all') ||
+    can('lint') || can('backup') || can('kb.delete')
 
   useEffect(() => {
     if (id) sessionStorage.setItem("openkb_last_kb", id)
@@ -192,7 +197,7 @@ export default function KbDetail() {
     }
   }, [id])
 
-  const upload = useUploadProgress(id, refreshInventory)
+  const upload = useUploadProgress(id, refreshInventory, can('doc.add'))
 
   // Drive sync: refresh the document list as files finish (not just at the
   // end), throttled so a fast sync doesn't fire one /list request per file.
@@ -270,6 +275,12 @@ export default function KbDetail() {
         }
         await refreshInventory()
       } catch (e) {
+        if (e instanceof ApiError && e.status === 403) {
+          // The client handles the toast and the updated permissions; the
+          // inventory refresh picks up any changed per-document ownership.
+          await refreshInventory()
+          return
+        }
         // A 409 multiple-match carries a structured detail `{ message, candidates }`
         // (see client.ts `ApiError.detail`); show the message + candidate names so
         // the user can pick a more specific identifier, instead of a raw JSON blob.
@@ -316,17 +327,17 @@ export default function KbDetail() {
             i18n switcher, see App.tsx) so the ml-auto gear clears the pill with
             room to spare. The reserve lives on this control row (not the header
             div) so the overview cards below keep symmetric px-6 width. */}
-        <div className="flex items-center gap-3 pr-28">
+        <div className="flex items-center gap-3 pr-28 workbench-chrome-lane">
           <span className="w-3 h-3 rounded-full bg-accent-brand" />
           <h1 className="text-[19px] font-extrabold tracking-tight text-foreground">{id}</h1>
-          <button
+          {showSettings && <button
             onClick={() => setSettingsOpen(true)}
             title={t('kb:settingsButton')}
             aria-label={t('kb:settingsButton')}
             className="ml-auto grid h-8 w-8 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           >
             <Settings2 className="w-4 h-4" />
-          </button>
+          </button>}
         </div>
         {inv && (
           <KbOverviewCards inv={inv} docCount={docCount} active={section} onSelect={selectSection} />
@@ -396,7 +407,7 @@ export default function KbDetail() {
         )}
       </motion.section>
 
-      <KbSettingsSheet
+      {showSettings && <KbSettingsSheet
         kb={id}
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
@@ -409,7 +420,7 @@ export default function KbDetail() {
           window.dispatchEvent(new CustomEvent('openkb:reload-kbs'))
           navigate('/kb')
         }}
-      />
+      />}
     </div>
   )
 }
@@ -442,6 +453,8 @@ interface ReaderProps {
  *  Markdown for a body-only textarea plus a read-only outlink/backlink panel. */
 function ReaderBody({ kb, selected, page, pageError, selectedPath, hasPages, inv, onWikiLink, onDeleted, onSaved }: ReaderProps) {
   const { t } = useTranslation(['kb', 'common'])
+
+  const { can } = useAuth()
 
   // Edit mode (F3). `links`/`linksError` are tagged with the path they belong
   // to (same discipline as `page`/`pageError` in KbDetail) so a slow response
@@ -485,17 +498,16 @@ function ReaderBody({ kb, selected, page, pageError, selectedPath, hasPages, inv
   // markdown a recompile can regenerate). Deletable is narrower — a summary is
   // removed by deleting its source document, never on its own. reports/index.md
   // are generated artifacts the backend refuses to mutate either way.
-  const canEdit =
-    selected.group === 'concepts/' ||
-    selected.group === 'entities/' ||
-    selected.group === 'summaries/'
-  const canDelete = selected.group === 'concepts/' || selected.group === 'entities/'
-  const confirmActive = deleteImpact !== null && deleteImpact.path === selected.path
+  const canEdit = can('page.edit') &&
+    (selected.group === 'concepts/' || selected.group === 'entities/' || selected.group === 'summaries/')
+  const canDelete = can('page.delete') && (selected.group === 'concepts/' || selected.group === 'entities/')
+  const editActive = canEdit && editing
+  const confirmActive = canDelete && deleteImpact !== null && deleteImpact.path === selected.path
   const linksReady = links && links.path === selected.path
   const linksFailed = linksError && linksError.path === selected.path
 
   const startEdit = () => {
-    if (!page || page.path !== selected.path) return
+    if (!canEdit || !page || page.path !== selected.path) return
     setDraft(page.content)
     setEditing(true)
     const path = selected.path
@@ -507,7 +519,7 @@ function ReaderBody({ kb, selected, page, pageError, selectedPath, hasPages, inv
   }
 
   const doSave = async () => {
-    if (saving) return
+    if (!canEdit || saving) return
     setSaving(true)
     try {
       const res = await editPage(kb, selected.path, draft)
@@ -522,35 +534,35 @@ function ReaderBody({ kb, selected, page, pageError, selectedPath, hasPages, inv
       setDraft('')
     } catch (e) {
       // Keep edit mode (and the draft) so a transient failure loses nothing.
-      toast.error(t('kb:pageOps.saveError', { error: errMsg(e) }))
+      if (!(e instanceof ApiError && e.status === 403)) toast.error(t('kb:pageOps.saveError', { error: errMsg(e) }))
     } finally {
       setSaving(false)
     }
   }
 
   const startDelete = async () => {
-    if (checkingDelete) return
+    if (!canDelete || checkingDelete) return
     setCheckingDelete(true)
     const path = selected.path
     try {
       const res = await deletePage(kb, path, true)
       setDeleteImpact({ path, backlinks: res.backlinks ?? [] })
     } catch (e) {
-      toast.error(t('kb:pageOps.deleteError', { error: errMsg(e) }))
+      if (!(e instanceof ApiError && e.status === 403)) toast.error(t('kb:pageOps.deleteError', { error: errMsg(e) }))
     } finally {
       setCheckingDelete(false)
     }
   }
 
   const doDelete = async () => {
-    if (deleting) return
+    if (!canDelete || deleting) return
     setDeleting(true)
     try {
       await deletePage(kb, selected.path)
       toast.success(t('kb:pageOps.deleteSuccess', { title: selected.title }))
       onDeleted()
     } catch (e) {
-      toast.error(t('kb:pageOps.deleteError', { error: errMsg(e) }))
+      if (!(e instanceof ApiError && e.status === 403)) toast.error(t('kb:pageOps.deleteError', { error: errMsg(e) }))
     } finally {
       setDeleting(false)
     }
@@ -563,7 +575,7 @@ function ReaderBody({ kb, selected, page, pageError, selectedPath, hasPages, inv
           wiki/{selected.group}
           {selected.title}
         </span>
-        {(canEdit || canDelete) && pageReady && !editing && !confirmActive && (
+        {(canEdit || canDelete) && pageReady && !editActive && !confirmActive && (
           <div className="ml-auto flex items-center gap-1.5">
             {canEdit && (
               <button
@@ -630,7 +642,7 @@ function ReaderBody({ kb, selected, page, pageError, selectedPath, hasPages, inv
         <div className="rounded-lg bg-red-50 dark:bg-red-500/10 border border-red-200/70 dark:border-red-500/25 px-3 py-2 text-[13px] text-red-600 dark:text-red-400">
           {t('common:pageLoadError', { error: pageError.message })}
         </div>
-      ) : editing && pageReady ? (
+      ) : editActive && pageReady ? (
         /* Edit mode (F3): body-only textarea + save/cancel + links panel. */
         <div className="space-y-3">
           <textarea
@@ -905,7 +917,10 @@ function DocumentsPane({
   onRefresh: () => void
   onDelete: (identifier: string) => Promise<void>
 }) {
-  const { t } = useTranslation(['kb', 'common'])
+  const { t, i18n } = useTranslation(['kb', 'common'])
+  const { can } = useAuth()
+  const allowRemove = can('doc.remove_own') || can('doc.remove_any')
+  const formatUploadDate = new Intl.DateTimeFormat(i18n.language, { dateStyle: 'medium', timeStyle: 'short' })
   // Inline delete confirm: `confirmName` is the row awaiting confirmation;
   // `deletingName` is the row whose remove request is in flight.
   const [confirmName, setConfirmName] = useState<string | null>(null)
@@ -970,7 +985,9 @@ function DocumentsPane({
   )
   const readerEmpty = docSource != null && docSource.content.trim().length === 0
 
-  const handleDelete = async (name: string) => {
+  const handleDelete = async (doc: WikiDocument) => {
+    if (!allowRemove || doc.can_remove === false) return
+    const name = doc.name
     setDeletingName(name)
     try {
       await onDelete(name)
@@ -983,11 +1000,12 @@ function DocumentsPane({
     <>
     <div className="h-full overflow-y-auto scroll-edge-top">
       <div className="max-w-[1280px] mx-auto px-8 lg:px-12 py-6">
-        <p className="text-[13px] text-muted-foreground">
-          {t('kb:upload.note')}
-        </p>
-
-        <DocumentUploadControls upload={upload} />
+        {can('doc.add') && (
+          <>
+            <p className="text-[13px] text-muted-foreground">{t('kb:upload.note')}</p>
+            <DocumentUploadControls upload={upload} />
+          </>
+        )}
 
         {/* Uploaded documents (real /api/v1/list) */}
         <div className="mt-6 flex items-center justify-between">
@@ -1007,89 +1025,108 @@ function DocumentsPane({
           )}
           {!invError && documents.length === 0 && (
             <div className="rounded-2xl border border-dashed border-[hsl(var(--glass-border))] py-10 text-center text-[13px] text-muted-foreground">
-              {t('kb:docs.empty')}
+              {t(can('doc.add') ? 'kb:docs.empty' : 'kb:docs.emptyReadOnly')}
             </div>
           )}
-          {documents.map((d, i) => (
-            <div
-              key={d.hash || d.name || i}
-              className={cn(
-                'anim-fade-up rounded-2xl border border-[hsl(var(--glass-border))] glass-2 px-4 py-3 flex items-center gap-3',
-                'transition-colors hover:border-foreground/20',
-                `anim-d${Math.min(i + 1, 4)}`,
-              )}
-            >
-              {/* The open-reader target is a real <button> covering the icon +
-                  title; the delete control is a SIBLING (not nested), so keyboard
-                  activation of delete never bubbles into opening the reader and
-                  no event-propagation guard is needed. */}
-              <button
-                type="button"
-                onClick={() => setOpenDoc(d)}
-                title={t('kb:docs.reader.open')}
-                className="flex min-w-0 flex-1 items-center gap-3 text-left rounded-xl cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-brand/50"
-              >
-                <span className="w-9 h-9 rounded-xl bg-muted border border-[hsl(var(--glass-border))] grid place-items-center shrink-0">
-                  <FileText className="w-4 h-4 text-muted-foreground" />
-                </span>
-                <div className="min-w-0">
-                  <div className="text-[13.5px] font-medium text-foreground truncate">{d.name}</div>
-                  <div className="text-[12px] text-muted-foreground mt-0.5">
-                    {d.display_type}
-                    {d.pages != null && <> · {t('kb:docs.pages', { count: d.pages })}</>}
-                  </div>
-                </div>
-              </button>
-              {/* Trailing controls: hash chip + delete, siblings of the open button. */}
-              <div className="flex items-center gap-2 shrink-0">
-                {d.hash && (
-                  <span className="font-mono2 text-[11px] text-muted-foreground bg-muted rounded px-1.5 py-0.5">
-                    {d.hash.slice(0, 8)}
-                  </span>
+          {documents.map((d, i) => {
+            const date = d.uploaded_at ? new Date(d.uploaded_at) : null
+            const uploadedAt = date && !Number.isNaN(date.getTime()) ? formatUploadDate.format(date) : null
+            return (
+              <div
+                key={d.hash || d.name || i}
+                className={cn(
+                  'anim-fade-up rounded-2xl border border-[hsl(var(--glass-border))] glass-2 px-4 py-3 flex items-center gap-3',
+                  'transition-colors hover:border-foreground/20',
+                  `anim-d${Math.min(i + 1, 4)}`,
                 )}
-                {d.name &&
-                  (confirmName === d.name ? (
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-[11.5px] text-muted-foreground">{t('kb:docs.delete.prompt')}</span>
-                      <button
-                        onClick={() => handleDelete(d.name)}
-                        disabled={deletingName === d.name}
-                        className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[12px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors disabled:opacity-60"
-                      >
-                        {deletingName === d.name && <Loader2 className="w-3 h-3 animate-spin" />}
-                        {t('kb:docs.delete.confirm')}
-                      </button>
-                      <button
-                        onClick={() => setConfirmName(null)}
-                        disabled={deletingName === d.name}
-                        className="inline-flex items-center h-7 px-2 rounded-lg text-[12px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-60"
-                      >
-                        {t('kb:docs.delete.cancel')}
-                      </button>
+              >
+                {/* The open-reader target is a real <button> covering the icon +
+                    title; the delete control is a SIBLING (not nested), so keyboard
+                    activation of delete never bubbles into opening the reader and
+                    no event-propagation guard is needed. */}
+                <button
+                  type="button"
+                  onClick={() => setOpenDoc(d)}
+                  title={t('kb:docs.reader.open')}
+                  className="flex min-w-0 flex-1 items-center gap-3 text-left rounded-xl cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-brand/50"
+                >
+                  <span className="w-9 h-9 rounded-xl bg-muted border border-[hsl(var(--glass-border))] grid place-items-center shrink-0">
+                    <FileText className="w-4 h-4 text-muted-foreground" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-[13.5px] font-medium text-foreground truncate">{d.name}</div>
+                    <div className="text-[12px] text-muted-foreground mt-0.5">
+                      {d.display_type}
+                      {d.pages != null && <> · {t('kb:docs.pages', { count: d.pages })}</>}
                     </div>
-                  ) : (
-                    <button
-                      onClick={() => setConfirmName(d.name)}
-                      title={t('kb:docs.delete.action')}
-                      aria-label={t('kb:docs.delete.action')}
-                      className="grid h-7 w-7 place-items-center rounded-lg text-muted-foreground hover:bg-red-50 dark:hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400 transition-colors"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  ))}
+                    <div className="mt-0.5 break-all text-[11.5px] text-muted-foreground">
+                      {t('kb:docs.uploadedBy', { email: d.uploaded_by ?? '—' })}
+                      {uploadedAt && <> · <time dateTime={d.uploaded_at ?? undefined}>{uploadedAt}</time></>}
+                    </div>
+                  </div>
+                </button>
+                {/* Trailing controls: hash chip + delete, siblings of the open button. */}
+                <div className="flex items-center gap-2 shrink-0">
+                  {d.hash && (
+                    <span className="font-mono2 text-[11px] text-muted-foreground bg-muted rounded px-1.5 py-0.5">
+                      {d.hash.slice(0, 8)}
+                    </span>
+                  )}
+                  {allowRemove && d.name && (d.can_remove === false ? (
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <button
+                            type="button"
+                            aria-disabled="true"
+                            aria-label={t('kb:docs.delete.action')}
+                            className="grid h-7 w-7 place-items-center rounded-lg text-muted-foreground/50 cursor-not-allowed"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </TooltipTrigger>
+                        <TooltipContent>{t('kb:docs.delete.ownership')}</TooltipContent>
+                      </Tooltip>
+                    ) : confirmName === d.name ? (
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[11.5px] text-muted-foreground">{t('kb:docs.delete.prompt')}</span>
+                        <button
+                          onClick={() => handleDelete(d)}
+                          disabled={deletingName === d.name}
+                          className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[12px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors disabled:opacity-60"
+                        >
+                          {deletingName === d.name && <Loader2 className="w-3 h-3 animate-spin" />}
+                          {t('kb:docs.delete.confirm')}
+                        </button>
+                        <button
+                          onClick={() => setConfirmName(null)}
+                          disabled={deletingName === d.name}
+                          className="inline-flex items-center h-7 px-2 rounded-lg text-[12px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-60"
+                        >
+                          {t('kb:docs.delete.cancel')}
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        onClick={() => setConfirmName(d.name)}
+                        title={t('kb:docs.delete.action')}
+                        aria-label={t('kb:docs.delete.action')}
+                        className="grid h-7 w-7 place-items-center rounded-lg text-muted-foreground hover:bg-red-50 dark:hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400 transition-colors"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    ))}
+                </div>
               </div>
-            </div>
-          ))}
+            )
+          })}
         </div>
 
         {/* Remote connectors: Google Drive is live; remaining cards are demand votes. */}
         <h2 className="mt-8 text-[13.5px] font-semibold text-foreground">{t('kb:remote.heading')}</h2>
-        <p className="mt-1 text-[12px] text-muted-foreground">
-          {t('kb:remote.note')}
-        </p>
+        {can('connectors') && <p className="mt-1 text-[12px] text-muted-foreground">{t('kb:remote.note')}</p>}
         <div className="mt-3 space-y-2.5">
           <GdriveConnectorPanel kb={kb} onSynced={onRefresh} />
-          <ConnectorCards />
+          {can('connectors') && <ConnectorCards />}
         </div>
       </div>
     </div>

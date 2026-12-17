@@ -50,7 +50,7 @@ def _default_fetch(kb_dir: Path, file: DriveFile) -> bytes:
 
 def _default_add(path: Path, kb_dir: Path) -> Any:
     bundle = resolve_credential_bundle(kb_dir)
-    return _add_for_api(path, kb_dir, bundle=bundle)
+    return _add_for_api(path, kb_dir, bundle=bundle, uploaded_by="gdrive")
 
 
 def _default_remove(kb_dir: Path, identifier: str) -> Any:

@@ -3,6 +3,8 @@ import { useSearchParams } from "react-router"
 import { Trans, useTranslation } from "react-i18next"
 import { ChevronDown, Cloud, FolderOpen, Loader2, Pause, Play, RefreshCw, Unplug } from "lucide-react"
 import { toast } from "sonner"
+import { useAuth } from "@/lib/auth-context"
+import { ApiError } from "@/api/client"
 import { useGdriveSync } from "@/lib/gdrive-sync-context"
 import {
   gdriveConnectSa,
@@ -24,6 +26,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 
+const isForbidden = (e: unknown) => e instanceof ApiError && e.status === 403
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 const inputCls =
@@ -37,6 +40,8 @@ export default function GdriveConnectorPanel({
   onSynced?: () => void
 }) {
   const { t } = useTranslation("common")
+  const { can } = useAuth()
+  const canManage = can("connectors")
   const [params, setParams] = useSearchParams()
   const [status, setStatus] = useState<GdriveStatus | null>(null)
   const [loading, setLoading] = useState(false)
@@ -57,7 +62,7 @@ export default function GdriveConnectorPanel({
       setStatus(await gdriveStatus(kb))
     } catch (e) {
       setStatus(null)
-      toast.error(errMsg(e))
+      if (!isForbidden(e)) toast.error(errMsg(e))
     } finally {
       setLoading(false)
     }
@@ -68,6 +73,7 @@ export default function GdriveConnectorPanel({
   }, [refresh])
 
   useEffect(() => {
+    if (!canManage) return
     const flag = params.get("gdrive")
     if (!flag) return
     const message = params.get("message")
@@ -78,9 +84,10 @@ export default function GdriveConnectorPanel({
     next.delete("message")
     setParams(next, { replace: true })
     void refresh()
-  }, [params, refresh, setParams, t])
+  }, [canManage, params, refresh, setParams, t])
 
   const run = async (fn: () => Promise<unknown>, ok?: string) => {
+    if (!canManage) return
     setBusy(true)
     try {
       await fn()
@@ -88,7 +95,7 @@ export default function GdriveConnectorPanel({
       await refresh()
       onSynced?.()
     } catch (e) {
-      toast.error(errMsg(e))
+      if (!isForbidden(e)) toast.error(errMsg(e))
     } finally {
       setBusy(false)
     }
@@ -109,6 +116,7 @@ export default function GdriveConnectorPanel({
     }, t("connector.gdrive.connectedToast"))
 
   const openPicker = async () => {
+    if (!canManage) return
     setPickerOpen(true)
     setParentId("root")
     setBusy(true)
@@ -116,20 +124,21 @@ export default function GdriveConnectorPanel({
       const r = await gdriveListFolders(kb, "root")
       setFolders(r.folders)
     } catch (e) {
-      toast.error(errMsg(e))
+      if (!isForbidden(e)) toast.error(errMsg(e))
     } finally {
       setBusy(false)
     }
   }
 
   const drill = async (id: string) => {
+    if (!canManage) return
     setParentId(id)
     setBusy(true)
     try {
       const r = await gdriveListFolders(kb, id)
       setFolders(r.folders)
     } catch (e) {
-      toast.error(errMsg(e))
+      if (!isForbidden(e)) toast.error(errMsg(e))
     } finally {
       setBusy(false)
     }
@@ -169,13 +178,13 @@ export default function GdriveConnectorPanel({
                 : status?.connected
                   ? status.folder_name
                     ? t("connector.gdrive.syncingFolder", { name: status.folder_name })
-                    : t("connector.gdrive.pickFolder")
+                    : t(canManage ? "connector.gdrive.pickFolder" : "connector.gdrive.connectedToast")
                   : t("connector.gdrive.disconnected")}
             </div>
           </div>
         </div>
 
-        {status?.error && (
+        {canManage && status?.error && (
           <p className="mt-2 text-[12px] text-red-600 dark:text-red-400">{status.error}</p>
         )}
         {status?.last_sync_at && (
@@ -190,7 +199,7 @@ export default function GdriveConnectorPanel({
           </p>
         )}
 
-        <div className="mt-3 flex flex-wrap gap-2">
+        {canManage && <div className="mt-3 flex flex-wrap gap-2">
           {!status?.connected && (
             <>
               <button
@@ -269,9 +278,10 @@ export default function GdriveConnectorPanel({
               </button>
             </>
           )}
-        </div>
+        </div>}
       </div>
 
+      {canManage && <>
       <Dialog open={saOpen} onOpenChange={setSaOpen}>
         <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-lg">
           <DialogHeader>
@@ -398,6 +408,7 @@ export default function GdriveConnectorPanel({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      </>}
     </>
   )
 }

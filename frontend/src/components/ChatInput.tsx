@@ -11,6 +11,7 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { listKbs, type KbSummary } from "@/api/kb"
 import ChatUploadDialog from "@/components/ChatUploadDialog"
+import { useAuth, type Permission } from "@/lib/auth-context"
 import { useCustomModels } from "@/lib/model-catalog"
 import { cn } from "@/lib/utils"
 
@@ -18,6 +19,7 @@ export interface SlashCommand {
   id: string
   cmd: string
   icon: LucideIcon
+  permission: Permission
 }
 
 /**
@@ -28,10 +30,10 @@ export interface SlashCommand {
  * time via `t(\`commands.${id}.label|desc\`)` (i18n `chat` namespace).
  */
 export const slashCommands: SlashCommand[] = [
-  { id: "deck", cmd: "/deck", icon: Presentation },
-  { id: "skill", cmd: "/skill", icon: Sparkles },
-  { id: "visualize", cmd: "/visualize", icon: Waypoints },
-  { id: "add", cmd: "/add", icon: Paperclip },
+  { id: "deck", cmd: "/deck", icon: Presentation, permission: "generate" },
+  { id: "skill", cmd: "/skill", icon: Sparkles, permission: "generate" },
+  { id: "visualize", cmd: "/visualize", icon: Waypoints, permission: "kb.read" },
+  { id: "add", cmd: "/add", icon: Paperclip, permission: "doc.add" },
 ]
 
 /** Commands this input handles itself (never sent as a chat turn). `/add`
@@ -65,18 +67,23 @@ export default function ChatInput({
   kbId, onKbChange, onSend, model, onModelChange, autoFocus, placeholder, disabled,
 }: Props) {
   const { t } = useTranslation("chat")
+  const { can } = useAuth()
+  const canReadKb = can("kb.read")
+  const canAdd = can("doc.add")
   const [kbs, setKbs] = useState<KbSummary[]>([])
   const customModels = useCustomModels()
   const [value, setValue] = useState("")
-  const [cmd, setCmd] = useState<SlashCommand | null>(null)
+  const [selected, setCmd] = useState<SlashCommand | null>(null)
+  const cmd = selected && can(selected.permission) ? selected : null
   const [menuOpen, setMenuOpen] = useState(false)
   const [idx, setIdx] = useState(0)
   const [uploadDialog, setUploadDialog] = useState<{ kb: string; open: boolean; note?: File } | null>(null)
   const taRef = useRef<HTMLTextAreaElement>(null)
 
   useEffect(() => {
+    if (!canReadKb) return
     listKbs().then((r) => setKbs(r.knowledge_bases)).catch(() => setKbs([]))
-  }, [])
+  }, [canReadKb])
 
   const modelLabel = model
     ? (customModels.find((m) => m.requested_model === model)?.display_name ?? model)
@@ -87,9 +94,9 @@ export default function ChatInput({
     if (query === null) return []
     const q = query.toLowerCase()
     return slashCommands.filter(
-      (c) => c.cmd.slice(1).startsWith(q) || t(`commands.${c.id}.label`).includes(query),
+      (c) => can(c.permission) && (c.cmd.slice(1).startsWith(q) || t(`commands.${c.id}.label`).includes(query)),
     )
-  }, [query, t])
+  }, [can, query, t])
 
   useEffect(() => {
     setMenuOpen(query !== null && filtered.length > 0)
@@ -100,11 +107,14 @@ export default function ChatInput({
     if (autoFocus) taRef.current?.focus()
   }, [autoFocus])
 
+  const paletteOpen = menuOpen && filtered.length > 0
+  const activeIndex = Math.min(idx, filtered.length - 1)
+
   /** Open the upload dialog. `noteText`, when given (from `/add <text>`), is
    *  wrapped as a single Markdown file and auto-submitted through the same
    *  upload pipeline as a picked file — see {@link ChatUploadDialog}. */
   const openUpload = (noteText?: string) => {
-    if (disabled) return false
+    if (disabled || !canAdd) return false
     if (!kbId) {
       toast.info(t("input.selectKb"))
       return false
@@ -115,6 +125,7 @@ export default function ChatInput({
   }
 
   const pick = (c: SlashCommand) => {
+    if (!can(c.permission)) return
     if (LOCAL_COMMAND_IDS.has(c.id)) {
       openUpload()
     } else {
@@ -145,10 +156,10 @@ export default function ChatInput({
   }
 
   const onKeyDown = (e: React.KeyboardEvent) => {
-    if (menuOpen) {
+    if (paletteOpen) {
       if (e.key === "ArrowDown") { e.preventDefault(); setIdx((i) => (i + 1) % filtered.length); return }
       if (e.key === "ArrowUp") { e.preventDefault(); setIdx((i) => (i - 1 + filtered.length) % filtered.length); return }
-      if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); pick(filtered[idx]); return }
+      if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); pick(filtered[activeIndex]); return }
       if (e.key === "Escape") { setMenuOpen(false); return }
     }
     if (e.key === "Backspace" && value === "" && cmd) { setCmd(null); return }
@@ -161,7 +172,7 @@ export default function ChatInput({
   return (
     <div className="relative">
       {/* 斜杠命令面板 */}
-      {menuOpen && (
+      {paletteOpen && (
         <div className="absolute bottom-full left-0 right-0 mb-2 rounded-apple-lg glass overflow-hidden z-20 anim-fade-up">
           <div className="px-3 pt-2.5 pb-1 text-[11px] font-semibold text-muted-foreground tracking-wide">{t("commands.paletteHeading")}</div>
           {filtered.map((c, i) => (
@@ -171,10 +182,10 @@ export default function ChatInput({
               onMouseEnter={() => setIdx(i)}
               className={cn(
                 "w-full flex items-center gap-3 px-3 py-2.5 text-left transition-colors",
-                i === idx ? "bg-accent-brand/10" : "",
+                i === activeIndex ? "bg-accent-brand/10" : "",
               )}
             >
-              <span className={cn("w-8 h-8 rounded-lg grid place-items-center shrink-0", i === idx ? "bg-accent-brand text-white" : "bg-muted text-muted-foreground")}>
+              <span className={cn("w-8 h-8 rounded-lg grid place-items-center shrink-0", i === activeIndex ? "bg-accent-brand text-white" : "bg-muted text-muted-foreground")}>
                 <c.icon className="w-4 h-4" />
               </span>
               <span className="min-w-0">
@@ -184,7 +195,7 @@ export default function ChatInput({
                 </span>
                 <span className="block text-[12px] text-muted-foreground truncate">{t(`commands.${c.id}.desc`)}</span>
               </span>
-              {i === idx && <kbd className="ml-auto text-[10px] text-muted-foreground border border-[hsl(var(--glass-border))] rounded px-1 py-0.5">Tab</kbd>}
+              {i === activeIndex && <kbd className="ml-auto text-[10px] text-muted-foreground border border-[hsl(var(--glass-border))] rounded px-1 py-0.5">Tab</kbd>}
             </button>
           ))}
         </div>
@@ -293,7 +304,7 @@ export default function ChatInput({
           </button>
         </div>
       </div>
-      {uploadDialog && (
+      {canAdd && uploadDialog && (
         // Keyed on the KB captured at open time: switching the composer's KB
         // while the dialog is open must not retarget an in-flight upload.
         <ChatUploadDialog

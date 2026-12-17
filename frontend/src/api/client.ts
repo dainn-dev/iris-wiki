@@ -1,5 +1,6 @@
 const LS_BASE = "openkb_api_base"
 const LS_TOKEN = "openkb_token"
+const LS_SESSION = "openkb_token_is_session"
 
 export function getApiBase(): string {
   return localStorage.getItem(LS_BASE) || ""
@@ -10,6 +11,20 @@ export function getToken(): string {
 export function setConnection(apiBase: string, token: string): void {
   localStorage.setItem(LS_BASE, apiBase)
   localStorage.setItem(LS_TOKEN, token)
+  localStorage.removeItem(LS_SESSION)
+}
+/** Store/clear the session token in the SAME slot the shared token uses
+ *  today (`setConnection`'s plumbing) — set on sign-in, cleared on sign-out. */
+export function setToken(token: string): void {
+  localStorage.setItem(LS_SESSION, "1")
+  localStorage.setItem(LS_TOKEN, token)
+}
+export function getSharedToken(): string {
+  return localStorage.getItem(LS_SESSION) ? "" : getToken()
+}
+export function clearToken(): void {
+  localStorage.removeItem(LS_TOKEN)
+  localStorage.removeItem(LS_SESSION)
 }
 
 /**
@@ -31,7 +46,7 @@ function checkBaseSafety(): void {
     if (url.origin !== window.location.origin && url.protocol === "http:") {
       baseSafetyWarned = true
       console.warn(
-        `[IRIS] API base "${base}" is cross-origin and served over http:. ` +
+        "[IRIS] The API base is cross-origin and served over http:. " +
           "Your API token is sent to this host in the clear on every request. " +
           "Use https for a remote API, or verify this URL is trusted.",
       )
@@ -49,8 +64,22 @@ export function baseUrl(): string {
 }
 
 let unauthorizedHandler: (() => void) | null = null
-export function onUnauthorized(cb: () => void): void {
-  unauthorizedHandler = cb
+export function onUnauthorized(cb?: () => void): void {
+  unauthorizedHandler = cb ?? null
+}
+
+/**
+ * Global 403 handler, set once by the auth provider: shows the "you don't
+ * have permission" toast and refreshes `/auth/me` in the background (the
+ * role may have just changed server-side). A request opted OUT via
+ * `silentForbidden` (an optional background read that must degrade quietly —
+ * e.g. the global/KB config reads behind the chat model picker, or
+ * `GET /config/models`) still throws its `ApiError` normally; only the global
+ * side effect is skipped for that one call.
+ */
+let forbiddenHandler: (() => void) | null = null
+export function onForbidden(cb?: () => void): void {
+  forbiddenHandler = cb ?? null
 }
 
 export class ApiError extends Error {
@@ -63,15 +92,33 @@ export class ApiError extends Error {
   detail?: unknown
   /** Top-level machine-readable code, when supplied separately from `detail`. */
   code?: string
+  retryAfter?: number
   constructor(status: number, message: string) {
     super(message)
     this.status = status
   }
 }
 
-/** Shared by JSON fetches and multipart uploads with XHR progress. */
-export function parseApiError(status: number, statusText: string, body?: unknown): ApiError {
-  if (status === 401) unauthorizedHandler?.()
+interface ErrorOptions {
+  silentForbidden?: boolean
+  silentUnauthorized?: boolean
+  isCurrent?: () => boolean
+  retryAfter?: string | null
+}
+
+/** Ignore auth side effects from a request sent by a previous session/server. */
+export function requestErrorScope(token = getToken()): () => boolean {
+  const base = getApiBase()
+  return () => getApiBase() === base && getToken() === token
+}
+
+/** Shared by JSON, blob, SSE and multipart requests. */
+export function parseApiError(
+  status: number,
+  statusText: string,
+  body?: unknown,
+  opts: ErrorOptions = {},
+): ApiError {
   let message = `${status} ${statusText}`
   let structured: unknown
   let code: string | undefined
@@ -90,19 +137,41 @@ export function parseApiError(status: number, statusText: string, body?: unknown
   const error = new ApiError(status, message)
   error.detail = structured
   error.code = code
+  if (opts.retryAfter && /^\d+$/.test(opts.retryAfter)) error.retryAfter = Number(opts.retryAfter)
+  if (opts.isCurrent?.() !== false) {
+    // A wrong current password in Change Password is not a stale session.
+    if (status === 401 && code !== "invalid_credentials" && !opts.silentUnauthorized) unauthorizedHandler?.()
+    if (status === 403 && !opts.silentForbidden) forbiddenHandler?.()
+  }
   return error
 }
 
 interface FetchOpts extends Pick<RequestInit, "method" | "signal" | "cache"> {
   body?: unknown
+  /** Skip the global 403 toast + background `/auth/me` refresh for THIS
+   *  request — the `ApiError` (status 403, code `forbidden`) is still thrown
+   *  so the caller can fall back. Default false (every action keeps the
+   *  toast); intended only for optional background reads that must degrade
+   *  quietly, e.g. the global/KB config reads behind the chat model picker
+   *  and Home, and `GET /config/models`. Has no effect on 401 handling. */
+  silentForbidden?: boolean
+  /** Public auth calls neither send a bearer nor trigger session expiry. */
+  publicAuth?: boolean
+  silentUnauthorized?: boolean
+}
+
+export async function responseError(res: Response, opts: ErrorOptions = {}): Promise<ApiError> {
+  const body: unknown = await res.json().catch(() => undefined)
+  return parseApiError(res.status, res.statusText, body, { ...opts, retryAfter: res.headers.get("Retry-After") })
 }
 
 /** JSON request/response helper. Attaches the bearer token when present. */
 export async function apiFetch<T>(path: string, opts: FetchOpts = {}): Promise<T> {
   const token = getToken()
+  const isCurrent = requestErrorScope(token)
   const headers: Record<string, string> = {}
   if (opts.body !== undefined) headers["Content-Type"] = "application/json"
-  if (token) headers["Authorization"] = `Bearer ${token}`
+  if (token && !opts.publicAuth) headers["Authorization"] = `Bearer ${token}`
 
   const res = await fetch(baseUrl() + path, {
     method: opts.method ?? (opts.body !== undefined ? "POST" : "GET"),
@@ -113,8 +182,7 @@ export async function apiFetch<T>(path: string, opts: FetchOpts = {}): Promise<T
   })
 
   if (!res.ok) {
-    const body: unknown = await res.json().catch(() => undefined)
-    throw parseApiError(res.status, res.statusText, body)
+    throw await responseError(res, { ...opts, isCurrent, silentUnauthorized: opts.publicAuth || opts.silentUnauthorized })
   }
 
   const ct = res.headers.get("content-type") || ""
@@ -128,13 +196,13 @@ export async function apiFetch<T>(path: string, opts: FetchOpts = {}): Promise<T
  * elements cannot carry an Authorization header, and the token must never
  * appear in a query string.
  */
-export async function fetchAsBlobUrl(path: string): Promise<string> {
+export async function fetchAsBlobUrl(path: string, opts: Pick<ErrorOptions, "silentForbidden"> = {}): Promise<string> {
   const token = getToken()
+  const isCurrent = requestErrorScope(token)
   const headers: Record<string, string> = {}
   if (token) headers["Authorization"] = `Bearer ${token}`
   const res = await fetch(baseUrl() + path, { headers })
-  if (res.status === 401) unauthorizedHandler?.()
-  if (!res.ok) throw new ApiError(res.status, `${res.status} ${res.statusText}`)
+  if (!res.ok) throw await responseError(res, { ...opts, isCurrent })
   const blob = await res.blob()
   return URL.createObjectURL(blob)
 }
@@ -157,8 +225,10 @@ export async function* apiStream(
   path: string,
   body: unknown,
   signal?: AbortSignal,
+  opts: Pick<ErrorOptions, "silentForbidden"> = {},
 ): AsyncGenerator<SseEvent> {
   const token = getToken()
+  const isCurrent = requestErrorScope(token)
   const headers: Record<string, string> = { "Content-Type": "application/json" }
   if (token) headers["Authorization"] = `Bearer ${token}`
 
@@ -168,8 +238,8 @@ export async function* apiStream(
     body: JSON.stringify(body),
     signal,
   })
-  if (res.status === 401) unauthorizedHandler?.()
-  if (!res.ok || !res.body) {
+  if (!res.ok) throw await responseError(res, { ...opts, isCurrent })
+  if (!res.body) {
     throw new ApiError(res.status, `${res.status} ${res.statusText}`)
   }
 

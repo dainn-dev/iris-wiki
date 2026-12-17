@@ -11,9 +11,11 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException
 from starlette.concurrency import run_in_threadpool
 
-from openkb.api_helpers import _resolve_kb, require_bearer_token
+from openkb.api_helpers import _resolve_kb
 from openkb.api_models import DocumentSourceRequest, DocumentSourceResponse
+from openkb.auth import Principal
 from openkb.documents import read_document_source
+from openkb.permissions import require_permission
 
 documents_router = APIRouter()
 
@@ -21,7 +23,7 @@ documents_router = APIRouter()
 @documents_router.post("/api/v1/document/source", response_model=DocumentSourceResponse)
 async def document_source_endpoint(
     request: DocumentSourceRequest,
-    _: None = Depends(require_bearer_token),
+    _: Principal = Depends(require_permission("kb.read")),
 ) -> DocumentSourceResponse:
     kb_dir = _resolve_kb(request.kb)
     try:
